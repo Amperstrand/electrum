@@ -26,7 +26,9 @@ python3 -m pytest -v electrum/plugins/satochip/tests/test_satochip_integration.p
 
 # Tier 4: User story lifecycle suite (ordered, requires card + runner script)
 ./scripts/run_user_stories.sh
-```
+
+# No card at all: the real applet in a simulator, destructive tiers included
+eval "$(bash scripts/satochip_sim.sh env)"   # see "Emulated Applets" below
 
 ---
 
@@ -143,6 +145,70 @@ Integration tests are skipped if no socket is found.
 
 ---
 
+## Emulated Applets
+
+The real applet code, compiled, running in jCardSim on the simulator host. The
+tests talk to it through pcscd exactly as to a real card, and its power can be
+switched, so the destructive tiers and Story 0 run unattended.
+
+```bash
+export SATOCHIP_SIM_SSH=<user@host with specter-javacard and java>
+export SATOCHIP_PYTHON=<venv>/bin/python
+
+bash scripts/satochip_sim.sh versions            # applet versions with compiled classes
+bash scripts/satochip_sim.sh up v0.14-0.2        # tunnel, simulator, pcscd in a container
+eval "$(bash scripts/satochip_sim.sh env)"       # exports PCSCLITE_CSOCK_NAME and SATOCHIP_SIM_CONTROL
+python3 -m pytest electrum/plugins/satochip/tests/test_satochip_integration.py \
+    --allow-destructive-card-tests
+
+bash scripts/satochip_sim.sh switch v0.16-0.1    # another applet, on a fresh card
+bash scripts/satochip_sim.sh power cycle         # what removing and reinserting the card does
+bash scripts/satochip_sim.sh down
+```
+
+The pcscd started by the script sees only the emulated reader, so a run
+against its socket cannot reach a real card; `env` says nothing when nothing
+is up.
+
+All versions one after the other, stories and integration suite each, with
+junit XML and a summary table:
+
+```bash
+scripts/run_satochip_matrix.sh                     # every version with classes
+scripts/run_satochip_matrix.sh v0.14-0.2 0.12      # only these
+scripts/run_satochip_matrix.sh --outdir DIR --skip-stories
+cat <outdir>/summary.txt
+```
+
+**Supported versions.** The earliest applet the plugin supports is 0.12; older
+ones do not even report whether they hold a seed (a blank one answers the
+status request with "setup not done" instead of its version). The card fixture
+of the integration suite and Story 0 skip everything below 0.12 with that
+reason.
+
+Matrix of 2026-12-14, pass/fail/skip:
+
+| Applet | Stories | Integration suite |
+|--------|---------|-------------------|
+| 0.16-0.1 | 4/0/0 | 155/0/16 |
+| 0.15-0.1, 0.15-0.0, 0.14-0.2, 0.14-0.1 | 4/0/0 | 144/0/27 |
+| 0.12 | 4/0/0 | 145/0/26 |
+| 0.11, 0.10-0.4, 0.10-0.1, 0.9-0.1, 0.8-0.1, 0.7-0.2, 0.7-0.1, 0.6-0.3 | 0/0/4 | 17/0/154 |
+
+So six of the 14 versions with compiled classes are supported; tests for a
+feature an applet does not have yet skip by version. The 17 passes below 0.12
+are the tests of the integration module that need no card. A skipped test is
+no evidence: read the reasons (`-rs`).
+
+**Clearing the seed.** `card_reset_seed()` exists from applet 0.8 on, but must
+not be used before 0.16: there it also clears the secp256k1 parameters of the
+key the applet derives with, and importing a seed does not set them again, so
+every derivation fails afterwards (SW `0002`) until the card is reset to
+factory. Applet 0.16 sets the parameters again right after clearing them. The
+suite therefore clears seeds through `clear_seed()`: `card_reset_seed()` from
+0.16 on, a factory reset and a new setup before. The GUI refuses "reset seed"
+on these applets (`SatochipPlugin.MIN_RESET_SEED_VERSION`).
+
 ## Safety Gates
 
 | Gate | Mechanism | Purpose |
@@ -191,7 +257,9 @@ into a storyboard:
 | `SATOCHIP_RECORD_SCREEN=1` | additionally `storyboard.mp4` / `.gif`, timed as run (needs `ffmpeg`) |
 | `SATOCHIP_ARTIFACT_DIR=<dir>` | where the artifact roots go (default: pytest's tmp dir) |
 | `--use-mock-card` | run against `ui_workflows/mock_card.py`: no card and no pcscd, card removals are simulated |
-| `SATOCHIP_ASSUME_FACTORY_RESET=1` | Story 0 only verifies that the card is blank instead of resetting it (for a simulator, which cannot power-cycle) |
+| `SATOCHIP_MOCK_PROTOCOL_VERSION=14` | the applet version the mock card behaves as (default: 16) |
+| `SATOCHIP_SIM_CONTROL=host:port` | power control of an emulated card, exported by `scripts/satochip_sim.sh env`: the tests remove and reinsert the card themselves, so Story 0 also runs headless |
+| `SATOCHIP_ASSUME_FACTORY_RESET=1` | Story 0 only verifies that the card is blank instead of resetting it (for a real card that shall stay as it is) |
 
 The observer also shows a **card panel**: the card's cached state (setup,
 seed, protocol, 2FA, PIN0/PUK0 tries) and the last card calls with their
@@ -281,7 +349,7 @@ FACTORY_RESET ──(card_setup)──▶ INITIALIZED ──(import_seed)──�
      ▲                                                            │
      │                                                    (5 wrong PINs)
      │                                                            ▼
-     └──────────(GP factory reset)──────── SEEDED ◀──(PUK recovery)── PIN_BLOCKED
+     └──────────(factory reset)─────────── SEEDED ◀──(PUK recovery)── PIN_BLOCKED
 ```
 
 ### Story Order
@@ -411,68 +479,55 @@ Upstream references:
 
 ---
 
-## Factory Reset Approaches
+## Factory Reset
 
-Returning a Satochip to factory state (blank card, `setup_done=False`) is the
-precondition for Story 0 and any fresh wallet test. Two approaches exist, each
-suited to a different context.
+How a card returns to factory state (blank, `setup_done=False`) depends on the
+applet version; the tests choose by themselves (`factory_reset_kind()` in
+`story_helpers.py`):
 
-| Approach | Mechanism | Card type | Physical interaction | Used by |
-|----------|-----------|-----------|---------------------|---------|
-| APDU-based | `card_reset_factory_signal()` via pysatochip | Any card (production or dev) | Required (~4 remove/reinsert cycles) | Story 0 (`TestStory0FactoryReset`) |
-| GP-based | GlobalPlatformPro via Podman/SSH | Dev/unlocked cards only | None (fully automated) | `scripts/remote_card_audit_reset.py` (standalone utility) |
+| Applet | Way | What a user does |
+|--------|-----|------------------|
+| 0.16 and later | one command, `card_reset_factory_v3()` (`B0 FD AA 55 00`) | nothing |
+| 0.12 – 0.15 | the signal protocol: one `card_reset_factory_signal()` per power cycle, five power cycles | removes and reinserts the card five times, following the status line |
+| before 0.12 | none: only installing the applet again clears the card | — (below the earliest supported version) |
 
----
+### The signal protocol (0.12 – 0.15)
 
-### APDU-Based Reset (Story 0)
+Verified on emulated applet 0.14-0.2; source of 0.12 to 0.15-0.1 is identical.
 
-Story 0 resets the card using a direct APDU sequence sent through pysatochip.
-No GP access or special key material is needed, so it works on production cards
-as well as development cards.
+1. The tests send `[0xB0, 0xFF, 0x00, 0x00, 0x00]`. The card answers `FF nn`,
+   nn being the power cycles still to go after this one: `FF04`, `FF03`,
+   `FF02`, `FF01`.
+2. The card is powered off and on. The counter lives in persistent memory and
+   the "signal received" flag in memory that a power cycle clears, so exactly
+   one signal counts per power cycle. A second signal in the same power cycle,
+   or any other command, answers `FF FF` and the count starts over.
+3. The signal after the fifth cycle answers `FF 00`; the card is blank (2FA
+   key, seed, keys and label wiped, PIN0 back to its initial value).
 
-**How it works:**
+The status line says what to do and counts down. There is nothing to click:
 
-1. `card_reset_factory_signal()` sends APDU `[0xB0, 0xFF, 0x00, 0x00, 0x00]` to
-   the card. This increments the card's internal reset counter.
-2. The card reports how many signals are still needed before the reset fires
-   (typically 4 total, dynamic per card).
-3. Between each APDU signal, the card **must be physically removed and
-   reinserted** into the reader. Software power cycling (`SCARD_UNPOWER_CARD`)
-   was tested and does **not** work — both approaches returned `0xFFFF`.
-   Physical removal is required.
-4. After reinsertion, a 2-second delay lets the pysatochip `CardMonitor` observer
-   complete initialization before the next signal is sent.
-5. Once all signals are received, the card resets to `setup_done=False`.
-
-A `mode_factory_reset` flag is set during the process to prevent the observer
-from interfering with the signal loop.
-
-**Run Story 0:**
-
-```bash
-# With GUI observer (required — user sees the step counter)
-SATOCHIP_OBSERVE_GUI=1 ./scripts/run_user_stories.sh --story 0
+```
+Remove the card: power cycle 2 of 5, 4 to go. You have 60 s.
+Reinsert the card. You have 60 s.
 ```
 
-**Physical interaction:**
+| Card | Story 0 runs | Who removes and reinserts |
+|------|--------------|---------------------------|
+| mock (`--use-mock-card`) | always | the mock itself |
+| emulated (`SATOCHIP_SIM_CONTROL`) | always, headless too | the tests, through the power control |
+| real | with `SATOCHIP_OBSERVE_GUI=1` | the user, who reads the window; without the GUI Story 0 skips, as there is nothing to read the instructions from |
 
-The GUI window shows a live step counter:
-```
-Step N/M: Remove card and reinsert to continue...
-```
+With `SATOCHIP_ASSUME_FACTORY_RESET=1` Story 0 only verifies that the card is
+blank, for a real card that shall not be touched.
 
-No button clicks are needed. Card presence is auto-detected by pysatochip's
-`CardMonitor`. Remove the card, wait for the prompt to update, then reinsert.
-Repeat until all steps complete (~4 cycles).
+On a real card the power cycle has to be a real one: when it was tried,
+resetting the card through the reader (`SCARD_UNPOWER_CARD`) did not count
+(answer `FF FF`), so the card is removed and reinserted. The emulator's
+unplug and replug is a real power cycle.
 
-⚠ **`SATOCHIP_OBSERVE_GUI=1` is mandatory for Story 0.** Without the GUI,
-there is no way to see the step counter or confirm the card is ready for the
-next removal.
-
-⚠ **`--headless` automatically skips Story 0.** Passing `--headless` to
-`run_user_stories.sh` implies `--no-reset`, so the factory reset story is
-skipped entirely. Use headless mode only when the card is already in a known
-blank state.
+Story 0 takes no extra cycle to verify: once the card answers that the reset
+is done, its status is read and must show `setup_done=False`.
 
 ---
 
@@ -511,7 +566,8 @@ for factory resets, which works on any card type.
 
 | Situation | Use |
 |-----------|-----|
-| Running the full user story suite | APDU-based (Story 0) — automatic |
-| Card is production/locked | APDU-based only |
-| Bulk dev resets, no physical access needed | GP-based (`remote_card_audit_reset.py`) |
-| Card already blank, skip reset | `--no-reset` or `--headless` |
+| Running the full user story suite | Story 0 — automatic, it picks the way by applet version |
+| Card is production/locked | Story 0 (the signal protocol from 0.12, the one command from 0.16) |
+| No card at hand | `scripts/satochip_sim.sh up <version>`, then the tests unattended |
+| Bulk dev resets of an unlocked dev card | GP-based (`remote_card_audit_reset.py`) |
+| Card already blank, skip reset | `--no-reset` (a real card in `--headless` mode does this by itself) |
