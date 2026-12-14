@@ -12,6 +12,7 @@ import html
 import json
 import os
 import shutil
+import socket
 import string
 import subprocess
 import time
@@ -787,45 +788,282 @@ def puk_preflight_check(cc):
     return puk_tries
 
 
-def _virtual_operator(cc: "Any", action: str) -> None:
-    """Let a simulated card act where a human would.
+# ---------------------------------------------------------------------------
+# Power control and factory reset
+#
+# An applet is reset to factory in one of two ways, chosen by its version:
+#
+#   >= 0.16    one command (INS 0xFD): nothing for the user to do
+#   0.12-0.15  the signal protocol: one reset signal (INS 0xFF) per power
+#              cycle, FACTORY_RESET_CYCLES power cycles. Any other command,
+#              or a second signal in the same power cycle, starts the count
+#              over (the card answers FF FF). The card answers FF nn with nn
+#              power cycles still to go and FF 00 when done. The user removes
+#              and reinserts the card while the status line counts down;
+#              there is nothing to click.
+#   < 0.12     no factory reset at all.  These applets are below the earliest
+#              one the plugin supports (0.12), so nothing resets them here.
+#
+# A mock card plays the removals itself. An emulated card (scripts/
+# satochip_sim.sh) is removed and reinserted through its power control, named
+# by SATOCHIP_SIM_CONTROL. A real card is left to the user.
+# ---------------------------------------------------------------------------
 
-    A real pysatochip CardConnector has no ``simulate_<action>`` attribute, so
-    this is a no-op for hardware.  MockCardConnector implements
-    ``simulate_unplug`` / ``simulate_replug``.
+SUPPORTED_MIN_APPLET_VERSION = 12  # the earliest applet the plugin supports
+FACTORY_RESET_CYCLES = 5  # the applet's MAX_RESET_COUNTER
+FACTORY_RESET_SIGNAL_MIN_VERSION = 12  # applet 0.12-0.4: "add reset to factory support"
+FACTORY_RESET_V3_MIN_VERSION = 16
+
+
+class _PowerControl:
+    """Power control of an emulated card, as offered by scripts/satochip_sim.sh."""
+
+    def __init__(self, endpoint: str) -> None:
+        host, _, port = endpoint.rpartition(":")
+        try:
+            self.address = (host or "127.0.0.1", int(port))
+        except ValueError as exc:
+            raise ValueError(f"SATOCHIP_SIM_CONTROL must be host:port, not {endpoint!r}") from exc
+
+    def __call__(self, command: str) -> str:
+        host, port = self.address
+        try:
+            with socket.create_connection(self.address, timeout=20) as conn:
+                conn.sendall(command.encode("ascii") + b"\n")
+                raw = conn.makefile("rb").readline()
+        except OSError as exc:
+            raise RuntimeError(
+                f"power control of the emulated card ({host}:{port}) is not reachable: {exc}"
+            ) from exc
+        reply = raw.decode(errors="replace").strip()
+        if not reply.startswith("OK"):
+            raise RuntimeError(f"the emulated card could not '{command}': {reply or 'no reply'}")
+        return reply
+
+
+def power_control() -> Optional[_PowerControl]:
+    """The power control of an emulated card, or None for any other card."""
+    endpoint = os.environ.get("SATOCHIP_SIM_CONTROL", "").strip()
+    return _PowerControl(endpoint) if endpoint else None
+
+
+def applet_protocol_version(cc: "Any") -> int:
+    """The protocol version the card reported, (major << 8) + minor.
+
+    The minor number is the applet version.  0 when the card has not
+    reported it yet.
+    """
+    version = getattr(cc, "protocol_version", None)
+    if not version and isinstance(getattr(cc, "_satochip_last_status", None), dict):
+        version = cc._satochip_last_status.get("protocol_version")
+    return int(version or 0)
+
+
+def factory_reset_kind(cc: "Any") -> Optional[str]:
+    """How the card can be reset to factory: "v3", "signal" or None."""
+    version = applet_protocol_version(cc)
+    if version >= FACTORY_RESET_V3_MIN_VERSION:
+        return "v3"
+    if version >= FACTORY_RESET_SIGNAL_MIN_VERSION:
+        return "signal"
+    return None
+
+
+def unsupported_applet(cc: "Any") -> Optional[str]:
+    """Why the tests cannot use this applet, or None when they can.
+
+    Applets before 0.12 are below the earliest version the plugin supports. A
+    blank one answers the status request with "setup not done" instead of its
+    version, which only applets before 0.12 do.
+    """
+    version = applet_protocol_version(cc)
+    if version:
+        if version < SUPPORTED_MIN_APPLET_VERSION:
+            return f"applet 0.{version} is below the earliest supported version, 0.12"
+        return None
+    if getattr(cc, "setup_done", None) is False:
+        return (
+            "a blank applet that reports no version, as only applets before 0.12 do; "
+            "the earliest supported version is 0.12"
+        )
+    return None
+
+
+def _virtual_operator(cc: "Any", action: str) -> None:
+    """Play the user's part where no user is present.
+
+    A mock card removes and reinserts itself; an emulated card is removed and
+    reinserted through its power control.  A real card is left to the user.
     """
     hook = getattr(cc, "simulate_%s" % action, None)
     if hook is not None:
         hook()
+        return
+    control = power_control()
+    if control is not None:
+        control(action)
 
 
-def wait_for_card_absent(cc: "Any", timeout: float = 30.0, app=None) -> bool:
+def _card_in_reader(cc: "Any") -> bool:
+    if not getattr(cc, "card_present", False):
+        return False
+    connection = getattr(getattr(cc, "cardservice", None), "connection", None)
+    return hasattr(connection, "transmit")
+
+
+def _wait_card(cc: "Any", present: bool, timeout: float, app, tick) -> bool:
+    """Poll the reader until the card is in the wanted state; False on timeout.
+
+    ``tick(seconds_left)`` is called whenever the countdown changes.
+    """
+    start = time.time()
+    shown = None
+    while True:
+        if app is not None:
+            app.processEvents()
+        if _card_in_reader(cc) == present:
+            return True
+        left = timeout - (time.time() - start)
+        if left <= 0:
+            return False
+        if tick is not None:
+            seconds = int(left)
+            if seconds != shown:
+                shown = seconds
+                tick(seconds)
+        time.sleep(0.3)
+
+
+def wait_for_card_absent(cc: "Any", timeout: float = 30.0, app=None, tick=None) -> bool:
     _virtual_operator(cc, "unplug")
-    start = time.time()
-    while (time.time() - start) < timeout:
-        if app is not None:
-            app.processEvents()
-        if not cc.card_present:
-            return True
-        time.sleep(0.3)
-    return not cc.card_present
+    return _wait_card(cc, False, timeout, app, tick)
 
 
-def wait_for_card_present(cc: "Any", timeout: float = 60.0, app=None) -> bool:
+def wait_for_card_present(cc: "Any", timeout: float = 60.0, app=None, tick=None) -> bool:
     _virtual_operator(cc, "replug")
-    start = time.time()
-    while (time.time() - start) < timeout:
-        if app is not None:
-            app.processEvents()
-        if not cc.card_present:
-            time.sleep(0.3)
-            continue
-        if getattr(cc, "cardservice", None) and hasattr(
-            getattr(cc.cardservice, "connection", None), "transmit"
+    return _wait_card(cc, True, timeout, app, tick)
+
+
+def _reset_signal(cc: "Any", give_up_on) -> "tuple[int, int]":
+    """Send the reset signal; returns (sw1, sw2).
+
+    Right after a reinsertion the connector's connection may not be usable
+    yet, so connection errors are retried; anything in ``give_up_on`` is not.
+    """
+    last: Exception = RuntimeError("reset signal not sent")
+    for _ in range(10):
+        try:
+            (_, sw1, sw2) = cc.card_reset_factory_signal()
+            return (sw1, sw2)
+        except give_up_on:
+            raise
+        except Exception as exc:  # connection not ready yet
+            last = exc
+            time.sleep(0.5)
+    raise last
+
+
+def _factory_reset_v3(cc: "Any", status_fn) -> str:
+    try:
+        from pysatochip.CardConnector import CardSetupNotDoneError
+    except ImportError:  # pragma: no cover - pysatochip is always there
+        CardSetupNotDoneError = None
+
+    cc.set_mode_factory_reset(True)
+    try:
+        status_fn("Factory reset: one command, nothing to do for you.", "reset_01_command")
+        try:
+            cc.card_reset_factory_v3()
+        except Exception as exc:
+            if CardSetupNotDoneError is not None and isinstance(exc, CardSetupNotDoneError):
+                status_fn("The card is already factory-fresh.", "reset_02_already_fresh")
+                return "v3"
+            raise
+    finally:
+        cc.set_mode_factory_reset(False)
+    status_fn("Factory reset done.", "reset_02_done")
+    return "v3"
+
+
+def _card_errors() -> "tuple[type, type]":
+    """(CardNotPresentError, CardResetToFactoryError) of pysatochip."""
+    from pysatochip.CardConnector import CardNotPresentError, CardResetToFactoryError
+
+    return CardNotPresentError, CardResetToFactoryError
+
+
+def _factory_reset_signal(cc: "Any", status_fn, app, timeout_per_step: int) -> str:
+    CardNotPresentError, CardResetToFactoryError = _card_errors()
+    total = FACTORY_RESET_CYCLES
+
+    def remove(text: str, shot: str) -> None:
+        status_fn(f"{text} You have {timeout_per_step} s.", shot)
+        if not wait_for_card_absent(
+            cc, timeout=timeout_per_step, app=app,
+            tick=lambda left: status_fn(f"{text} {left} s.", None),
         ):
-            return True
-        time.sleep(0.3)
-    return False
+            raise RuntimeError("Factory reset timed out waiting for card removal.")
+
+    def reinsert(text: str, shot: str) -> None:
+        status_fn(f"{text} You have {timeout_per_step} s.", shot)
+        if not wait_for_card_present(
+            cc, timeout=timeout_per_step, app=app,
+            tick=lambda left: status_fn(f"{text} {left} s.", None),
+        ):
+            raise RuntimeError("Factory reset timed out waiting for card reinsertion.")
+        time.sleep(2.0)
+
+    cc.set_mode_factory_reset(True)
+    try:
+        remove(f"Remove the card: power cycle 1 of {total}.", "reset_01_remove")
+        reinsert("Reinsert the card.", "reset_02_reinsert")
+        aborts = 0
+        vanished = 0
+        while True:
+            try:
+                (sw1, sw2) = _reset_signal(cc, (CardNotPresentError, CardResetToFactoryError))
+            except CardResetToFactoryError:
+                break
+            except CardNotPresentError:
+                vanished += 1
+                if vanished > 5:
+                    raise RuntimeError("Factory reset failed: the card keeps disappearing.")
+                reinsert("The card is not detected. Reinsert the card.", "reset_not_present")
+                continue
+
+            if (sw1, sw2) in ((0xFF, 0x00), (0x9C, 0x04)):
+                # done, or nothing was set up and there is nothing to erase
+                break
+            if (sw1, sw2) == (0xFF, 0xFF):
+                # another command reached the card during the power cycle
+                aborts += 1
+                if aborts > 3:
+                    raise RuntimeError(
+                        "Factory reset aborted by the card three times (FF FF): a command "
+                        "other than the reset signal reaches it during a power cycle."
+                    )
+                remove("The card lost count. Remove the card:", "reset_retry_remove")
+                reinsert("Reinsert the card.", "reset_retry_reinsert")
+                continue
+            if sw1 == 0xFF and 0 < sw2 <= total:
+                cycle = total - sw2 + 1
+                remove(
+                    f"Remove the card: power cycle {cycle} of {total}, {sw2} to go.",
+                    f"reset_{2 * cycle - 1:02d}_remove",
+                )
+                reinsert("Reinsert the card.", f"reset_{2 * cycle:02d}_reinsert")
+                continue
+            if (sw1, sw2) == (0x6D, 0x00):
+                raise RuntimeError(
+                    "Factory reset failed: the card does not know the reset signal (error 0x6D00)."
+                )
+            raise RuntimeError(
+                f"Factory reset failed with unexpected error: {hex(256 * sw1 + sw2)}"
+            )
+        status_fn("Factory reset done.", "reset_done")
+        return "signal"
+    finally:
+        cc.set_mode_factory_reset(False)
 
 
 def apdu_factory_reset(
@@ -833,105 +1071,18 @@ def apdu_factory_reset(
     status_fn,
     app=None,
     timeout_per_step: int = 60,
-) -> bool:
-    cc.set_mode_factory_reset(True)
-    try:
-        status_fn("Remove card for fresh session...", "reset_00_remove")
-        if not wait_for_card_absent(cc, timeout=timeout_per_step, app=app):
-            raise RuntimeError("Factory reset timed out waiting for card removal.")
+) -> str:
+    """Bring the card back to factory state; returns how: "v3" or "signal".
 
-        status_fn("Reinsert card to begin reset...", "reset_01_reinsert")
-        if not wait_for_card_present(cc, timeout=timeout_per_step, app=app):
-            raise RuntimeError("Factory reset timed out waiting for card reinsertion.")
-
-        time.sleep(2.0)
-
-        try:
-            from pysatochip.CardConnector import CardNotPresentError
-        except ImportError:
-            CardNotPresentError = Exception
-        try:
-            from pysatochip.CardConnector import CardResetToFactoryError
-        except ImportError:
-            CardResetToFactoryError = None
-
-        step_count = 0
-        cla_retries = 0
-        cnp_retries = 0
-        MAX_CNP_RETRIES = 5
-
-        while True:
-            try:
-                (_, sw1, sw2) = cc.card_reset_factory_signal()
-                cnp_retries = 0  # reset on success
-            except CardNotPresentError:
-                cnp_retries += 1
-                if cnp_retries > MAX_CNP_RETRIES:
-                    raise RuntimeError(
-                        f"Factory reset failed: card not present after {MAX_CNP_RETRIES} retries."
-                    )
-                status_fn("Card not detected. Reinsert card...", "reset_card_not_present")
-                if not wait_for_card_present(cc, timeout=timeout_per_step, app=app):
-                    raise RuntimeError("Factory reset timed out waiting for card reinsertion.")
-                time.sleep(2.0)
-                continue
-            except Exception as _e:
-                if CardResetToFactoryError is not None and isinstance(_e, CardResetToFactoryError):
-                    cc.card_disconnect()
-                    return True
-                raise
-
-            if sw1 == 0xFF and sw2 == 0x00:
-                cc.card_disconnect()
-                return True
-
-            if sw1 == 0xFF and sw2 == 0xFF:
-                status_fn("Card not removed. Remove card...", "reset_retry_remove")
-                if not wait_for_card_absent(cc, timeout=timeout_per_step, app=app):
-                    raise RuntimeError("Factory reset timed out waiting for card removal.")
-
-                status_fn("Reinsert card...", "reset_retry_reinsert")
-                if not wait_for_card_present(cc, timeout=timeout_per_step, app=app):
-                    raise RuntimeError("Factory reset timed out waiting for card reinsertion.")
-
-                time.sleep(2.0)
-                continue
-
-            if sw1 == 0xFF and sw2 > 0x00:
-                step_count += 1
-                status_fn(
-                    f"Step {step_count} ({sw2} remaining): Remove card...",
-                    f"reset_{step_count:02d}_remove",
-                )
-                if not wait_for_card_absent(cc, timeout=timeout_per_step, app=app):
-                    raise RuntimeError("Factory reset timed out waiting for card removal.")
-
-                status_fn("Reinsert card...", f"reset_{step_count:02d}_reinsert")
-                if not wait_for_card_present(cc, timeout=timeout_per_step, app=app):
-                    raise RuntimeError("Factory reset timed out waiting for card reinsertion.")
-
-                time.sleep(2.0)
-                continue
-
-            if sw1 == 0x9C and sw2 == 0x04:
-                return True
-
-            if sw1 == 0x6D and sw2 == 0x00:
-                raise RuntimeError("Factory reset failed: instruction not supported (error 0x6D00).")
-
-            if sw1 == 0x6E and sw2 == 0x00:
-                cla_retries += 1
-                if cla_retries > 3:
-                    raise RuntimeError("Factory reset failed: class not supported (error 0x6E00).")
-                print(
-                    f"[factory-reset] Warning: got 0x6E00 (CLA not supported), "
-                    f"retrying ({cla_retries}/3) after observer settle delay."
-                )
-                time.sleep(3.0)
-                continue
-
-            raise RuntimeError(
-                f"Factory reset failed with unexpected error: {hex(256 * sw1 + sw2)}"
-            )
-    finally:
-        cc.set_mode_factory_reset(False)
+    See the section "Power control and factory reset" above for the two ways.
+    An applet without factory reset raises RuntimeError.
+    ``status_fn(text, shot_name)`` reports progress to the user; with
+    ``shot_name`` None it only refreshes the status line, which is how the
+    countdown runs without a screenshot per second.
+    """
+    kind = factory_reset_kind(cc)
+    if kind == "v3":
+        return _factory_reset_v3(cc, status_fn)
+    if kind == "signal":
+        return _factory_reset_signal(cc, status_fn, app, timeout_per_step)
+    raise RuntimeError(f"applet 0.{applet_protocol_version(cc)} has no factory reset")

@@ -61,11 +61,11 @@ from electrum.plugins.satochip.tests.story_helpers import (
     create_story_recorder,
     set_status,
     record_event,
-    require_card_state,
     puk_preflight_check,
-    wait_for_card_absent,
-    wait_for_card_present,
+    power_control,
     apdu_factory_reset,
+    factory_reset_kind,
+    unsupported_applet,
 )
 
 # ---------------------------------------------------------------------------
@@ -169,10 +169,17 @@ class TestStory0FactoryReset:
 
     Precondition:  Card may be in any state (FACTORY_RESET, INITIALIZED, SEEDED,
                    or PIN_BLOCKED).
-    Action:        Use APDU-based reset signaling to return the card to a clean
-                   FACTORY_RESET state.  This flow requires physical card
-                   removal/reinsertion cycles and must run in GUI observer mode
-                   (SATOCHIP_OBSERVE_GUI=1).  No subprocess/GP tooling is used.
+    Action:        Return the card to a clean FACTORY_RESET state, the way its
+                   applet version allows: one command from applet 0.16 on; for
+                   0.12 to 0.15 one reset signal per power cycle, the user
+                   removing and reinserting the card five times while the
+                   status line counts down (nothing to click).  Applets before
+                   0.12 have no factory reset: the emulator installs the applet
+                   again, a real card skips this story.  No subprocess/GP
+                   tooling is used.
+                   A mock or emulated card is removed and reinserted by the
+                   tests; a real card needs GUI observer mode
+                   (SATOCHIP_OBSERVE_GUI=1) so the user can read what to do.
     Postcondition: Card is in FACTORY_RESET state — setup_done=False,
                    is_seeded=False, PIN tries restored to maximum.
 
@@ -194,22 +201,27 @@ class TestStory0FactoryReset:
         def _status(text: str, shot_name: str | None = None) -> None:
             set_status(text, shot_name, PREFIX, widget, status_label, app, artifacts.screenshot_dir, observe_gui, recorder=recorder)
 
-        _ = (require_card_state, wait_for_card_absent)
+        # Removing and reinserting the card needs hands: a mock card does it
+        # itself, the tests do it for an emulated card, and a real card needs
+        # a user who can read the instructions, hence the GUI observer.
+        hands_free = hasattr(cc_session, "simulate_unplug") or power_control() is not None
+        kind = factory_reset_kind(cc_session)
 
-        # A mock card plays the remove/reinsert itself, so it needs nobody
-        # watching a window; hardware does.
-        mock_card = hasattr(cc_session, "simulate_unplug")
-        if not observe_gui and not mock_card:
-            _cascade_skip["story_0"] = "SKIPPED: GUI required for APDU reset"
+        if kind is None:  # applet before 0.12: no factory reset, and not supported
+            reason = unsupported_applet(cc_session) or "the applet has no factory reset"
+            _cascade_skip["story_0"] = f"SKIPPED: {reason}"
+            pytest.skip(reason)
+        if not observe_gui and not hands_free:
+            _cascade_skip["story_0"] = "SKIPPED: GUI required, the card must be removed and reinserted"
             pytest.skip("Story 0 requires GUI mode (SATOCHIP_OBSERVE_GUI=1)")
 
-        _status("Starting factory reset...", "00_start")
+        _status(f"Starting factory reset ({kind})...", "00_start")
 
         if os.environ.get("SATOCHIP_ASSUME_FACTORY_RESET") == "1":
-            # For a card that is already factory-fresh (a freshly started applet
-            # simulator has no power cycle to reset from): verify the
-            # precondition instead of resetting, so the lifecycle can continue.
-            # Nothing is written to the card; a card that is not blank fails.
+            # For a card that shall stay as it is (for example a real card):
+            # verify the precondition instead of resetting, so the lifecycle
+            # can continue.  Nothing is written to the card; a card that is
+            # not blank fails.
             (_, sw1, sw2, status_dict) = cc_session.card_get_status()
             setup_done = status_dict.get("setup_done")
             record_event(
@@ -238,15 +250,15 @@ class TestStory0FactoryReset:
             )
             pytest.skip("Factory reset skipped: card verified factory-fresh (SATOCHIP_ASSUME_FACTORY_RESET=1)")
 
-        _status("Running APDU factory-reset flow...", "01_apdu_start")
         try:
-            _ = apdu_factory_reset(cc_session, _status, app=app)
+            how = apdu_factory_reset(cc_session, _status, app=app)
         except RuntimeError as exc:
             _cascade_skip["story_0"] = f"FAILED: {exc}"
             _status(f"FAILED: {exc}", "03_failed")
             record_event(
                 {
-                    "event": "factory_reset_apdu",
+                    "event": "factory_reset",
+                    "kind": kind,
                     "status": "failed",
                     "error": str(exc),
                 },
@@ -255,49 +267,17 @@ class TestStory0FactoryReset:
             )
             pytest.fail(str(exc))
 
-        _status("APDU reset flow complete", "02_apdu_done")
-
         record_event(
             {
-                "event": "factory_reset_apdu",
+                "event": "factory_reset",
+                "kind": kind,
+                "how": how,
                 "status": "ok",
                 "observe_gui_env": os.environ.get("SATOCHIP_OBSERVE_GUI"),
             },
             artifacts.log_path,
             events,
         )
-
-        _status("Remove card for final verification...", "03_verify_remove")
-        if not wait_for_card_absent(cc_session, timeout=60, app=app):
-            _cascade_skip["story_0"] = "FAILED: timed out waiting for card removal before verification"
-            _status("FAILED: card was not removed", "03_failed_verify_remove")
-            record_event(
-                {
-                    "event": "factory_reset_verification",
-                    "status": "failed",
-                    "error": "Timed out waiting for card removal before final verification",
-                },
-                artifacts.log_path,
-                events,
-            )
-            pytest.fail("Timed out waiting for card removal before final verification")
-
-        _status("Reinsert card for status check...", "03_verify_reinsert")
-        if not wait_for_card_present(cc_session, timeout=60, app=app):
-            _cascade_skip["story_0"] = "FAILED: timed out waiting for card reconnection"
-            _status("FAILED: card did not reconnect", "03_failed_reconnect")
-            record_event(
-                {
-                    "event": "factory_reset_verification",
-                    "status": "failed",
-                    "error": "Timed out waiting for card reconnection after APDU reset",
-                },
-                artifacts.log_path,
-                events,
-            )
-            pytest.fail("Timed out waiting for card reconnection after APDU reset")
-
-        time.sleep(2.0)
 
         _status("Verifying card is factory-reset...", "04_verify_blank")
         try:
@@ -337,7 +317,6 @@ class TestStory0FactoryReset:
             artifacts.log_path,
             events,
         )
-
 
 # ---------------------------------------------------------------------------
 # Story 1 — Wallet Setup and Sign

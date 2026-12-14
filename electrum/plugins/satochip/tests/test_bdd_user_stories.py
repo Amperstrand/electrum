@@ -36,8 +36,9 @@ from electrum.plugins.satochip.tests.story_helpers import (
     set_status,
     record_event,
     apdu_factory_reset,
-    wait_for_card_absent,
-    wait_for_card_present,
+    factory_reset_kind,
+    unsupported_applet,
+    power_control,
 )
 
 
@@ -67,7 +68,7 @@ def bdd_context():
 
 
 # Background steps
-@given("a real Satochip card is connected via remote reader")
+@given("a Satochip card is connected to the reader")
 def card_connected(cc_session: Any, bdd_context: dict, story_artifact_root: Path):
     """Verify card is connected and initialize artifacts."""
     # Create artifacts directory
@@ -75,6 +76,9 @@ def card_connected(cc_session: Any, bdd_context: dict, story_artifact_root: Path
     
     # Verify card is accessible
     (_, sw1, sw2, status) = cc_session.card_get_status()
+    reason = unsupported_applet(cc_session)  # a blank applet before 0.12 answers 9C04 here
+    if reason:
+        pytest.skip(reason)
     assert sw1 == 0x90, f"Card not accessible: SW={sw1:02X}{sw2:02X}"
     
     return bdd_context
@@ -83,10 +87,13 @@ def card_connected(cc_session: Any, bdd_context: dict, story_artifact_root: Path
 @given("the GUI observer is active")
 def gui_observer_active(cc_session: Any, bdd_context: dict, request: Any):
     """Create GUI observer for test visualization."""
+    if factory_reset_kind(cc_session) is None:  # applet before 0.12
+        pytest.skip(unsupported_applet(cc_session) or "the applet has no factory reset")
     observe_gui = os.environ.get("SATOCHIP_OBSERVE_GUI", "0") == "1"
-    # Without a GUI, the remove/reinsert steps need a connector that can
-    # simulate them (the mock card).
-    if not observe_gui and not hasattr(cc_session, "simulate_unplug"):
+    # Without a GUI, removing and reinserting the card needs a mock card or
+    # an emulated one with its power control.
+    hands_free = hasattr(cc_session, "simulate_unplug") or power_control() is not None
+    if not observe_gui and not hands_free:
         pytest.skip("Story 0 requires GUI mode (SATOCHIP_OBSERVE_GUI=1)")
 
     title = "BDD: Story 0 - Factory Reset"
@@ -171,51 +178,6 @@ def verify_reset_completed(bdd_context: dict):
     if observe_gui and status_label is not None:
         status_label.setText("APDU reset verified complete")
         app.processEvents()
-
-
-@when("the card is removed for final verification")
-def remove_for_verification(cc_session: Any, bdd_context: dict):
-    """Wait for user to remove card for final verification."""
-    app, widget, status_label, observe_gui = bdd_context["observer"]
-    artifacts = bdd_context["artifacts"]
-    
-    def _status(text: str, shot_name: str | None = None) -> None:
-        set_status(
-            text, shot_name, "bdd-reset",
-            widget, status_label, app,
-            artifacts.screenshot_dir, observe_gui,
-            recorder=bdd_context["recorder"],
-        )
-    
-    _status("Remove card for final verification...", "02_verify_remove")
-    
-    if not wait_for_card_absent(cc_session, timeout=60, app=app):
-        _status("FAILED: card not removed", "99_failed_remove")
-        pytest.fail("Timed out waiting for card removal for verification")
-
-
-@when("the card is reinserted for status check")
-def reinsert_for_status_check(cc_session: Any, bdd_context: dict):
-    """Wait for user to reinsert card for status check."""
-    app, widget, status_label, observe_gui = bdd_context["observer"]
-    artifacts = bdd_context["artifacts"]
-    
-    def _status(text: str, shot_name: str | None = None) -> None:
-        set_status(
-            text, shot_name, "bdd-reset",
-            widget, status_label, app,
-            artifacts.screenshot_dir, observe_gui,
-            recorder=bdd_context["recorder"],
-        )
-    
-    _status("Reinsert card for status check...", "03_verify_reinsert")
-    
-    if not wait_for_card_present(cc_session, timeout=60, app=app):
-        _status("FAILED: card not reinserted", "99_failed_reinsert")
-        pytest.fail("Timed out waiting for card reinsertion for status check")
-    
-    # Small delay for card to stabilize
-    time.sleep(2.0)
 
 
 @then("the card status shows setup_done is False")

@@ -56,6 +56,12 @@ from electrum.bip32 import BIP32Node, convert_bip32_intpath_to_strpath
 from electrum.crypto import sha256d
 from electrum.keystore import bip39_to_seed
 
+from electrum.plugins.satochip.tests.story_helpers import (
+    FACTORY_RESET_CYCLES,
+    FACTORY_RESET_SIGNAL_MIN_VERSION,
+    FACTORY_RESET_V3_MIN_VERSION,
+)
+
 try:
     from pysatochip.CardConnector import (
         CardNotPresentError,
@@ -65,6 +71,7 @@ try:
         PinRequiredError,
         UnexpectedSW12Error,
         UninitializedSeedError,
+        UnsupportedFeatureError,
         WrongPinError,
     )
 except ImportError:  # pragma: no cover - pysatochip is always present for the suites
@@ -90,6 +97,9 @@ except ImportError:  # pragma: no cover - pysatochip is always present for the s
             self.sw2 = sw2
 
     class UninitializedSeedError(Exception):
+        pass
+
+    class UnsupportedFeatureError(Exception):
         pass
 
     class WrongPinError(Exception):
@@ -188,7 +198,7 @@ class MockCardConnector:
         label: str = "(none)",
         pin_tries_max: int = 5,
         puk_tries_max: int = 3,
-        reset_removals: int = 2,
+        reset_removals: int = FACTORY_RESET_CYCLES,
     ) -> None:
         if state not in ALL_STATES:
             raise ValueError(f"unknown mock state {state!r}; expected one of {ALL_STATES}")
@@ -224,8 +234,10 @@ class MockCardConnector:
         self._last_node: Optional[BIP32Node] = None
         self._nodes: Dict[bytes, BIP32Node] = {}
         self.parser: Optional[SimpleNamespace] = None
+        # factory reset of applets 0.12 to 0.15: one signal per power cycle
         self.reset_removals = int(reset_removals)
         self._reset_remaining: Optional[int] = None
+        self._signal_used = False
 
         self.state = state
         if state == STATE_PIN_BLOCKED:
@@ -241,8 +253,21 @@ class MockCardConnector:
     def __repr__(self) -> str:
         return f"<MockCardConnector state={self.state} protocol={self.protocol_version}>"
 
+    # Answered by the reader or the card manager, the applet never sees them,
+    # so they do not disturb the factory-reset count.
+    NOT_CARD_COMMANDS = frozenset(
+        {"card_disconnect", "card_get_ATR", "card_get_CPLC", "card_get_IIN", "card_get_CIN"}
+    )
+
     def _log(self, name: str) -> None:
         self.call_log.append((time.monotonic(), name))
+        if (
+            name.startswith("card_")
+            and name != "card_reset_factory_signal"
+            and name not in self.NOT_CARD_COMMANDS
+        ):
+            self._signal_used = True
+            self._reset_remaining = None
 
     def _transmit_stub(self, apdu, *args):
         return (bytes(apdu), 0x90, 0x00)
@@ -272,6 +297,7 @@ class MockCardConnector:
         self._2fa_key = None
         self.needs_2FA = False
         self._reset_remaining = None
+        self._signal_used = True
         for pin_id in (0, 1):
             self._pin_cache[pin_id] = None
             self._pin_verified[pin_id] = False
@@ -493,23 +519,39 @@ class MockCardConnector:
         return self.parser.authentikey
 
     def card_reset_factory_signal(self):
-        """Stepwise end of the factory-reset protocol, as the story's helper sees it.
+        """One step of the factory reset of applets 0.12 to 0.15.
 
-        The real card asks for N card removals and answers (0xFF, remaining)
-        after each fresh session, then (0xFF, 0x00) when done.  The mock counts
-        the signals the same way (reset_removals cycles) and returns to BLANK
-        on the last one; the remove/reinsert itself is played by
-        simulate_unplug()/simulate_replug() on the test's request.
+        The card counts power cycles, not signals: the first signal after a
+        power cycle brings the count down and is answered (0xFF, power cycles
+        left); a second signal in the same power cycle, or any other command,
+        makes the card lose count (0xFF, 0xFF).  The signal of the last power
+        cycle erases everything and is answered (0xFF, 0x00).  The removal and
+        reinsertion itself is played by simulate_unplug()/simulate_replug()
+        on the test's request.  Older applets do not know the signal.
         """
         self._log("card_reset_factory_signal")
+        if not FACTORY_RESET_SIGNAL_MIN_VERSION <= self.protocol_version < FACTORY_RESET_V3_MIN_VERSION:
+            return ([], SW_INS_NOT_SUPPORTED[0], SW_INS_NOT_SUPPORTED[1])
         if self._reset_remaining is None:
             self._reset_remaining = self.reset_removals
-        if self._reset_remaining > 0:
-            sw2 = self._reset_remaining
-            self._reset_remaining -= 1
-            return ([], 0xFF, sw2)
+        if self._signal_used:
+            self._reset_remaining = None
+            return ([], 0xFF, 0xFF)
+        self._signal_used = True
+        self._reset_remaining -= 1
+        if self._reset_remaining == 0:
+            self._factory_reset()
+            return ([], 0xFF, 0x00)
+        return ([], 0xFF, self._reset_remaining)
+
+    def card_reset_factory_v3(self):
+        """Factory reset of applets from 0.16 on: one command, nothing to remove."""
+        self._log("card_reset_factory_v3")
+        if self.protocol_version < FACTORY_RESET_V3_MIN_VERSION:
+            raise UnsupportedFeatureError()
+        self._require_setup()
         self._factory_reset()
-        return ([], 0xFF, 0x00)
+        return ([], SW_OK[0], SW_OK[1])
 
     # -- virtual operator ----------------------------------------------------
 
@@ -523,10 +565,15 @@ class MockCardConnector:
 
     def _schedule_presence(self, present: bool, delay: float) -> None:
         action = "replug" if present else "unplug"
-        timer = threading.Timer(max(0.0, delay), setattr, args=(self, "card_present", present))
+        timer = threading.Timer(max(0.0, delay), self._set_present, args=(present,))
         timer.daemon = True
         timer.start()
         self._log("simulate_%s" % action)
+
+    def _set_present(self, present: bool) -> None:
+        self.card_present = present
+        if present:
+            self._signal_used = False
 
     # -- BIP32 / signing -----------------------------------------------------
 
@@ -675,6 +722,11 @@ class MockCardConnectorFactory:
             raise ValueError(
                 f"unknown mock state {state!r}; expected one of {sorted(set(cls._ALIASES.values()))}"
             ) from None
+        # SATOCHIP_MOCK_PROTOCOL_VERSION makes the mock play another applet
+        # version for a whole run, e.g. 14 for applet 0.14-x.
+        overrides.setdefault(
+            "protocol_version", int(os.environ.get("SATOCHIP_MOCK_PROTOCOL_VERSION", "16"))
+        )
         return MockCardConnector(state=resolved, **overrides)
 
     @staticmethod
