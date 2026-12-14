@@ -1146,6 +1146,11 @@ class SatochipPlugin(HW_PluginBase):
     # Minimum protocol version for Taproot support (v0.14+)
     MIN_TAPROOT_VERSION = 14
 
+    # Minimum protocol version to reset the seed (v0.16+). Before that, the
+    # reset also clears the curve parameters of the derivation key, so nothing
+    # can be derived until the card is reset to factory.
+    MIN_RESET_SEED_VERSION = 16
+
     def __init__(self, parent, config, name):
         _logger.info(f"[SatochipPlugin] init()")
         HW_PluginBase.__init__(self, parent, config, name)

@@ -1000,6 +1000,15 @@ class SatochipSettingsDialog(WindowModalDialog):
     def reset_seed(self, client):
         _logger.info("In reset_seed")
 
+        version = getattr(client.cc, "protocol_version", None) or 0
+        if 0 < version < SatochipPlugin.MIN_RESET_SEED_VERSION:
+            self.window.show_error(_(
+                "Cannot reset the seed safely: with applet version 0.{version}, the card "
+                "cannot derive keys any more after a seed reset.\n\n"
+                "Update the Satochip applet to version 0.16 or later, "
+                "or reset the card to factory instead.").format(version=version))
+            return
+
         msg = ''.join([
             _("⚠️ WARNING!\n\n"),
             _("You are about to reset the seed of your Satochip.\n"),

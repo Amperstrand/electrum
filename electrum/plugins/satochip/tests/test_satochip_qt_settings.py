@@ -122,6 +122,16 @@ class TestSatochipQtSettings(ElectrumTestCase):
             d4.reset_2FA(client4)
         d4.window.show_error.assert_called()
 
+    def test_reset_seed_refused_on_old_applet(self):
+        # Before applet 0.16 a seed reset leaves the card unable to derive keys.
+        d = self._mk_dialog()
+        d.reset_seed_dialog = MagicMock(return_value="1234")
+        cc = SimpleNamespace(protocol_version=14, card_reset_seed=MagicMock())
+        d.reset_seed(SimpleNamespace(cc=cc))
+        d.reset_seed_dialog.assert_not_called()
+        cc.card_reset_seed.assert_not_called()
+        d.window.show_error.assert_called_once()
+
     def test_reset_seed_paths(self):
         d = self._mk_dialog()
         d.reset_seed_dialog = lambda msg: None
@@ -140,6 +150,7 @@ class TestSatochipQtSettings(ElectrumTestCase):
         d3 = self._mk_dialog()
         d3.reset_seed_dialog = lambda msg: "1234"
         cc3 = SimpleNamespace(
+            protocol_version=16,  # the applet version a reset is safe on
             needs_2FA=True,
             parser=SimpleNamespace(authentikey_coordx=b"\x02" + b"\x11" * 32),
             card_crypt_transaction_2FA=MagicMock(side_effect=[("id", "enc"), "challenge:abcd"]),
