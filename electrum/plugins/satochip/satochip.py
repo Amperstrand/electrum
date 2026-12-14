@@ -194,7 +194,8 @@ class SatochipClient(HardwareClientBase):
         return self._soft_device_id
 
     def _ensure_card_connection(self, timeout: float = 3.0) -> bool:
-        """Wait for pysatochip's RemovalObserver to finish setting up cardservice.connection.
+        """Wait for pysatochip's RemovalObserver to finish setting up cardservice.connection,
+        applet selection, and initial status query.
         Returns True if the card is present and connection is ready, False on timeout.
         """
         start = time.time()
@@ -204,6 +205,17 @@ class SatochipClient(HardwareClientBase):
                 continue
             cs = getattr(self.cc, 'cardservice', None)
             if cs is not None and hasattr(getattr(cs, 'connection', None), 'transmit'):
+                card_type = getattr(self.cc, 'card_type', None)
+                if card_type == 'card':
+                    time.sleep(0.05)
+                    continue
+                if (
+                    isinstance(card_type, str)
+                    and not getattr(self.cc, 'mode_factory_reset', False)
+                    and getattr(self.cc, 'setup_done', None) is None
+                ):
+                    time.sleep(0.05)
+                    continue
                 return True
             time.sleep(0.15)
         return False
@@ -844,7 +856,7 @@ class Satochip_KeyStore(Hardware_KeyStore):
             if compsig == b'':
                 self.handler.show_error(
                     _("Wrong signature!\nThe 2FA device may have rejected the action."))
-            return compsig
+            return bytes(compsig) if isinstance(compsig, bytearray) else compsig
 
         except CardNotPresentError as e:
             _logger.error(f"[Satochip_KeyStore] sign_message: card not present: {e}")

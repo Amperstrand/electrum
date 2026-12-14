@@ -327,17 +327,20 @@ class TestRemoteCardHardware:
             if not available:
                 pytest.skip("No smartcard readers available")
             
-            reader = available[0]
             from smartcard.CardConnection import CardConnection
-            connection = reader.createConnection()
-            connection.connect(CardConnection.T1_protocol)
-            
-            # Try to read ATR (this proves connection works)
-            atr = connection.getATR()
+            atr = None
+            for reader in available:
+                try:
+                    connection = reader.createConnection()
+                    connection.connect(CardConnection.T1_protocol)
+                    atr = connection.getATR()
+                    connection.disconnect()
+                    if atr:
+                        break
+                except Exception:
+                    continue
             assert atr is not None
             assert len(atr) > 0
-            
-            connection.disconnect()
             
         except ImportError:
             pytest.skip("pyscard not installed")
