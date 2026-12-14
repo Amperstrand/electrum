@@ -52,11 +52,18 @@ from electrum.plugins.satochip import satochip
 from electrum.plugins.satochip.satochip import SatochipPlugin, SatochipClient
 from electrum.simple_config import SimpleConfig
 from electrum.plugins.satochip.tests.conftest import has_remote_pcscd
+from electrum.plugins.satochip.tests.story_helpers import (
+    SUPPORTED_MIN_APPLET_VERSION,
+    apdu_factory_reset,
+    applet_protocol_version,
+    unsupported_applet,
+)
 
 
 # =============================================================================
 # Helpers
 # =============================================================================
+
 
 def _mk_plugin():
     """Create a SatochipPlugin instance via object.__new__ (no __init__)."""
@@ -447,12 +454,16 @@ def cc_live(request):
 
     cc = None
     try:
-        cc = CardConnector(_DummyCardClient(), logging.WARNING)
+        try:
+            cc = CardConnector(_DummyCardClient(), logging.WARNING)
+        except Exception as exc:  # no pcscd behind the socket: nothing to talk to
+            pytest.skip(f"No card service behind {os.environ.get('PCSCLITE_CSOCK_NAME')}: {exc}")
         # The CardMonitor thread may take a moment to fully initialize the
-        # pcscd connection after creation.  Retry card_get_status() until it
-        # succeeds (or we give up after 5 attempts × 0.5 s = 2.5 s).
+        # pcscd connection after creation (a simulator that was just restarted
+        # a little longer).  Retry card_get_status() until it succeeds (or we
+        # give up after 20 attempts × 0.5 s = 10 s).
         import time
-        for _attempt in range(5):
+        for _attempt in range(20):
             try:
                 _, sw1, sw2, _ = cc.card_get_status()
                 if (sw1, sw2) == (0x90, 0x00):
@@ -460,6 +471,9 @@ def cc_live(request):
             except Exception:
                 pass
             time.sleep(0.5)
+        reason = unsupported_applet(cc)  # None from applet 0.12 on
+        if reason:
+            pytest.skip(reason)
         # card_get_status() sets needs_secure_channel=True for initialized
         # cards.  The CardObserver thread calls card_initiate_secure_channel()
         # after detecting card insertion, but there is a race between that
@@ -552,8 +566,10 @@ class TestCardStatusIdentity:
         version = d["protocol_version"]
         # version is (major<<8)+minor, e.g. 0x000C = 12 = v0.12
         assert isinstance(version, int), f"protocol_version should be int, got {type(version)}"
-        assert version >= 0x000C, (
-            f"protocol_version 0x{version:04x} too old — minimum is 0x000C (v0.12)")
+        assert version >= SUPPORTED_MIN_APPLET_VERSION, (
+            f"protocol_version 0x{version:04x} too old — minimum is "
+            f"0x{SUPPORTED_MIN_APPLET_VERSION:04X} (v0.{SUPPORTED_MIN_APPLET_VERSION})"
+        )
 
     def test_protocol_version_cached_on_connector(self, cc_live):
         """protocol_version must be cached as cc.protocol_version after card_get_status()."""
@@ -1166,12 +1182,12 @@ class TestWalletCreationGeneratedSeed:
     Phase 3c: Reset the seed, generate fresh random entropy and import it.
 
     This exercises the "create new wallet on card" flow:
-      1. ``card_reset_seed()``  — clear the BIP32 master seed
+      1. ``clear_seed()``  — leave the card without a seed
       2. Generate 64 bytes of random entropy locally (simulating what the user
          would do: generate a mnemonic → convert to BIP39 masterseed bytes)
       3. ``card_bip32_import_seed()``  — load the new seed
       4. Derive xpubs and confirm they are consistent (stable across two calls)
-      5. ``card_reset_seed()`` again — leave the card in a clean state
+      5. ``clear_seed()`` again — leave the card in a clean state
          (setup_done=True, is_seeded=False) ready for the next test run
 
     Card state required:  setup_done=True  (any seeded state is handled)
@@ -1202,9 +1218,9 @@ class TestWalletCreationGeneratedSeed:
             f"PIN verification before reset failed: SW=0x{sv1:02x}{sv2:02x}"
         )
 
-        _, sw1, sw2 = cc_live.card_reset_seed(list(TESTPIN))
+        _, sw1, sw2 = clear_seed(cc_live)
         assert (sw1, sw2) == (0x90, 0x00), (
-            f"card_reset_seed() failed: SW=0x{sw1:02x}{sw2:02x}"
+            f"clear_seed() failed: SW=0x{sw1:02x}{sw2:02x}"
         )
         assert cc_live.is_seeded is False, "cc.is_seeded should be False after reset"
 
@@ -1316,9 +1332,9 @@ class TestWalletCreationGeneratedSeed:
         _, sv1, sv2 = cc_live.card_verify_PIN_simple(TESTPIN)
         assert (sv1, sv2) == (0x90, 0x00)
 
-        _, sw1, sw2 = cc_live.card_reset_seed(list(TESTPIN))
+        _, sw1, sw2 = clear_seed(cc_live)
         assert (sw1, sw2) == (0x90, 0x00), (
-            f"Final cleanup card_reset_seed() failed: SW=0x{sw1:02x}{sw2:02x}"
+            f"Final cleanup clear_seed() failed: SW=0x{sw1:02x}{sw2:02x}"
         )
 
         (_, _, _, d2) = cc_live.card_get_status()
@@ -1988,9 +2004,9 @@ class TestWalletSetupAndSign:
                 "⚠ Card already seeded — resetting seed first.",
                 "step03_reset_seed"
             )
-            _, sw1, sw2 = cc_live.card_reset_seed(list(TESTPIN))
+            _, sw1, sw2 = clear_seed(cc_live)
             assert (sw1, sw2) == (0x90, 0x00), (
-                f"card_reset_seed() failed: SW=0x{sw1:02x}{sw2:02x}"
+                f"clear_seed() failed: SW=0x{sw1:02x}{sw2:02x}"
             )
             _record({"event": "seed_reset", "step": 3, "reason": "card was already seeded"})
 
@@ -2376,12 +2392,48 @@ def _holds_abandon_seed(cc_live):
     return pubkey.get_public_key_bytes(compressed=True) == expected
 
 
-def unseed_card(cc_live, what="a destructive test"):
-    """Clear the card's seed after a destructive phase that replaced it.
+# Before applet 0.16, resetSeed() clears the secp256k1 parameters of the
+# derivation key together with the key, and importing a seed does not set
+# them again: nothing can be derived until the card is reset to factory
+# (every derivation then fails with error 0x0002).  Applet 0.16 sets the
+# parameters again right after clearKey().
+RESET_SEED_SAFE_MIN_VERSION = 16
 
-    card_reset_seed() exists from protocol 16 on.  An older applet keeps its
-    seed until a factory reset, which is reported and left to the operator.
+
+def _card_setup(cc_live):
+    """card_setup() with the suite's parameters; the card must be blank."""
+    (_, sw1, sw2) = cc_live.card_setup(
+        5, 1, list(TESTPIN), list(TESTPUK),
+        1, 1, list(os.urandom(16)), list(os.urandom(16)),  # PIN1/PUK1: unused
+        32, 0,  # secmemsize, memsize
+        0x01, 0x01, 0x01,  # create_object_ACL, create_key_ACL, create_pin_ACL
+    )
+    assert (sw1, sw2) == (0x90, 0x00), f"card_setup() failed: SW=0x{sw1:02x}{sw2:02x}"
+
+
+def clear_seed(cc_live, what="a destructive test"):
+    """Leave the card set up with TESTPIN and without a seed.
+
+    From applet 0.16 on this is card_reset_seed(). An older applet is reset
+    to factory and set up again instead (see RESET_SEED_SAFE_MIN_VERSION):
+    a mock or emulated card is removed and reinserted by the tests, a real
+    card by the user, who reads what to do. Without hands the seed stays.
     """
+    if applet_protocol_version(cc_live) >= RESET_SEED_SAFE_MIN_VERSION:
+        return cc_live.card_reset_seed(list(TESTPIN))
+
+    def status(text, shot_name=None):
+        print(f"[{what}] {text}", flush=True)
+
+    apdu_factory_reset(cc_live, status)  # RuntimeError if the applet has no factory reset
+    _card_setup(cc_live)
+    cc_live.card_get_status()  # refresh the connector's view of the card
+    print(f"[{what}] card reset to factory and set up again, without a seed")
+    return ([], 0x90, 0x00)
+
+
+def unseed_card(cc_live, what="a destructive test"):
+    """Clear the card's seed after a destructive phase that replaced it."""
     try:
         (_, _, _, d) = cc_live.card_get_status()
         if not d['is_seeded']:
@@ -2389,14 +2441,7 @@ def unseed_card(cc_live, what="a destructive test"):
         cc_live.card_verify_PIN_simple(TESTPIN)
         if _holds_abandon_seed(cc_live):
             return
-        if d['protocol_version'] < 16:
-            print(
-                f"[{what}] NOTICE: this applet (protocol {d['protocol_version']}) cannot reset the "
-                "seed; the card keeps it until a factory reset, so the phases that compare against "
-                "ABANDON_MNEMONIC will stop with a clear message."
-            )
-            return
-        _, sw1, sw2 = cc_live.card_reset_seed(list(TESTPIN))
+        _, sw1, sw2 = clear_seed(cc_live, what)
         print(f"[{what}] seed cleared again: SW=0x{sw1:02x}{sw2:02x}")
     except Exception as exc:
         print(f"[{what}] could not clear the card's seed: {exc!r}")
@@ -2422,6 +2467,9 @@ def _ensure_seeded_global(cc_live):
     global _abandon_seed_verified
     from electrum.keystore import bip39_to_seed
     (_, _, _, d) = cc_live.card_get_status()
+    if not d.get('setup_done', True):
+        _card_setup(cc_live)  # left blank by a factory reset
+        (_, _, _, d) = cc_live.card_get_status()
     if d['is_seeded']:
         if _abandon_seed_verified:
             return
@@ -3650,6 +3698,16 @@ class TestSeedReset:
         # We can't access fixtures here — _reseed_in_teardown handles it.
         pass
 
+    @pytest.fixture(autouse=True)
+    def _reset_seed_must_be_safe(self, cc_live):
+        """Before applet 0.16, card_reset_seed() leaves the card unable to derive."""
+        if applet_protocol_version(cc_live) < RESET_SEED_SAFE_MIN_VERSION:
+            pytest.skip(
+                f"applet 0.{applet_protocol_version(cc_live)}: card_reset_seed() also clears the "
+                "secp256k1 parameters of the derivation key, so nothing can be derived until "
+                "the card is reset to factory (fixed in applet 0.16)"
+            )
+
     def _reseed_if_needed(self, cc_live):
         """Re-import the abandon seed if the card is currently unseeded."""
         from electrum.keystore import bip39_to_seed
@@ -4727,7 +4785,7 @@ class TestE2EFullLifecycle:
 
         try:
             # ── Step 1-2: Reset seed ──
-            cc_live.card_reset_seed(TESTPIN)
+            clear_seed(cc_live)
             _, _, _, d = cc_live.card_get_status()
             assert not d['is_seeded'], "is_seeded should be False after reset"
 
@@ -4790,7 +4848,7 @@ class TestE2EFullLifecycle:
         finally:
             # Restore seed for subsequent tests
             try:
-                cc_live.card_reset_seed(TESTPIN)
+                clear_seed(cc_live)
             except Exception:
                 pass
             try:
@@ -4810,12 +4868,12 @@ class TestE2EFullLifecycle:
 
         try:
             # First reset + reseed
-            cc_live.card_reset_seed(TESTPIN)
+            clear_seed(cc_live)
             ak1 = self._reseed_abandon(cc_live)
             ak1_bytes = ak1.get_public_key_bytes(compressed=True)
 
             # Second reset + reseed
-            cc_live.card_reset_seed(TESTPIN)
+            clear_seed(cc_live)
             ak2 = self._reseed_abandon(cc_live)
             ak2_bytes = ak2.get_public_key_bytes(compressed=True)
 
@@ -4826,7 +4884,7 @@ class TestE2EFullLifecycle:
             )
         finally:
             try:
-                cc_live.card_reset_seed(TESTPIN)
+                clear_seed(cc_live)
             except Exception:
                 pass
             try:
@@ -5237,7 +5295,7 @@ class TestE2ESeedSwitch:
     def _reseed(self, cc_live, mnemonic):
         """Reset + import a seed from mnemonic."""
         from electrum.keystore import bip39_to_seed
-        cc_live.card_reset_seed(TESTPIN)
+        clear_seed(cc_live)
         seed = list(bip39_to_seed(mnemonic, passphrase=""))
         return cc_live.card_bip32_import_seed(seed)
 
@@ -5459,7 +5517,7 @@ class TestE2ECardReset:
 
         try:
             # ── Reset ──
-            cc_live.card_reset_seed(TESTPIN)
+            clear_seed(cc_live)
             _, _, _, d = cc_live.card_get_status()
             assert not d['is_seeded']
 
@@ -5504,7 +5562,7 @@ class TestE2ECardReset:
 
         finally:
             try:
-                cc_live.card_reset_seed(TESTPIN)
+                clear_seed(cc_live)
             except Exception:
                 pass
             try:
@@ -5520,7 +5578,7 @@ class TestE2ECardReset:
 
         try:
             for iteration in range(3):
-                cc_live.card_reset_seed(TESTPIN)
+                clear_seed(cc_live)
                 self._reseed_abandon(cc_live)
                 node = _card_get_xpub(cc_live, "m/44'/0'/0'")
                 assert node.to_xpub() == _XPUB_44, (
@@ -5528,7 +5586,7 @@ class TestE2ECardReset:
                 )
         finally:
             try:
-                cc_live.card_reset_seed(TESTPIN)
+                clear_seed(cc_live)
             except Exception:
                 pass
             try:

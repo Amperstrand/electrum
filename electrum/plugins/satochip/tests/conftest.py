@@ -354,7 +354,10 @@ def cc_session(request):
 
     cc = None
     try:
-        cc = CardConnector(_DummyCardClient(), logging.WARNING)
+        try:
+            cc = CardConnector(_DummyCardClient(), logging.WARNING)
+        except Exception as exc:  # no pcscd behind the socket: nothing to talk to
+            pytest.skip(f"No card service behind {os.environ.get('PCSCLITE_CSOCK_NAME')}: {exc}")
         import time
         for _attempt in range(5):
             try:
