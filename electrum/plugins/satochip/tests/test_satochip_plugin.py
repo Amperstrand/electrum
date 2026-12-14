@@ -164,6 +164,28 @@ class TestSatochipClient(ElectrumTestCase):
         cc.is_seeded = True
         self.assertTrue(c.is_initialized())
 
+    def test_ensure_card_connection_waits_for_select_and_status(self):
+        cc = SimpleNamespace(
+            card_present=True,
+            cardservice=SimpleNamespace(connection=SimpleNamespace(transmit=lambda x: ([], 0x90, 0x00))),
+            card_type="card",
+            mode_factory_reset=False,
+            setup_done=None,
+        )
+        c = self._mk_client(cc=cc)
+        ticks = [0]
+
+        def fake_sleep(_dt):
+            ticks[0] += 1
+            if ticks[0] == 1:
+                cc.card_type = "Satochip"
+            elif ticks[0] == 2:
+                cc.setup_done = True
+
+        with patch("electrum.plugins.satochip.satochip.time.sleep", side_effect=fake_sleep):
+            self.assertTrue(c._ensure_card_connection(timeout=1.0))
+        self.assertEqual(ticks[0], 2)
+
     def test_close_calls_disconnect_and_observer_cleanup(self):
         cc = MagicMock()
         cc.cardmonitor = MagicMock()
@@ -457,11 +479,12 @@ class TestSatochipKeystore(ElectrumTestCase):
             cc=SimpleNamespace(
                 needs_2FA=False,
                 card_bip32_get_extendedkey=lambda p: (object(), b"\x00" * 32),
-                card_sign_message=lambda *a, **k: ([], 0x90, 0x00, b"sig"),
+                card_sign_message=lambda *a, **k: ([], 0x90, 0x00, bytearray(b"sig")),
             ),
         )
         ks.get_client = lambda: client
         sig = ks.sign_message((0, 1), "hello", None)
+        self.assertIsInstance(sig, bytes)
         self.assertEqual(b"sig", sig)
 
     def test_do_challenge_response(self):

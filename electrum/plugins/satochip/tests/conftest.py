@@ -118,16 +118,17 @@ def can_detect_card():
         if not available_readers:
             return False
         
-        # Try to establish connection with first reader
-        reader = available_readers[0]
-        try:
-            connection = reader.createConnection()
-            connection.connect(CardConnection.T1_protocol)
-            atr = connection.getATR()
-            connection.disconnect()
-            return atr is not None
-        except Exception:
-            return False
+        for reader in available_readers:
+            try:
+                connection = reader.createConnection()
+                connection.connect(CardConnection.T1_protocol)
+                atr = connection.getATR()
+                connection.disconnect()
+                if atr is not None:
+                    return True
+            except Exception:
+                continue
+        return False
     except ImportError:
         return False
     except Exception as e:
