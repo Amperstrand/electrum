@@ -32,6 +32,7 @@ from pytest_bdd import scenario, given, when, then
 from electrum.plugins.satochip.tests.story_helpers import (
     StoryArtifacts,
     create_gui_observer,
+    create_story_recorder,
     set_status,
     record_event,
     apdu_factory_reset,
@@ -80,15 +81,18 @@ def card_connected(cc_session: Any, bdd_context: dict, story_artifact_root: Path
 
 
 @given("the GUI observer is active")
-def gui_observer_active(bdd_context: dict, request: Any):
+def gui_observer_active(cc_session: Any, bdd_context: dict, request: Any):
     """Create GUI observer for test visualization."""
     observe_gui = os.environ.get("SATOCHIP_OBSERVE_GUI", "0") == "1"
-    
-    if not observe_gui:
+    # Without a GUI, the remove/reinsert steps need a connector that can
+    # simulate them (the mock card).
+    if not observe_gui and not hasattr(cc_session, "simulate_unplug"):
         pytest.skip("Story 0 requires GUI mode (SATOCHIP_OBSERVE_GUI=1)")
-    
-    app, widget, status_label, observe_active = create_gui_observer("BDD: Story 0 - Factory Reset")
+
+    title = "BDD: Story 0 - Factory Reset"
+    app, widget, status_label, observe_active = create_gui_observer(title, card=cc_session)
     bdd_context["observer"] = (app, widget, status_label, observe_active)
+    bdd_context["recorder"] = create_story_recorder(bdd_context["artifacts"].artifact_dir, title)
     
     def cleanup():
         if widget is not None:
@@ -124,7 +128,8 @@ def initiate_apdu_reset(cc_session: Any, bdd_context: dict):
         set_status(
             text, shot_name, "bdd-reset",
             widget, status_label, app,
-            artifacts.screenshot_dir, observe_gui
+            artifacts.screenshot_dir, observe_gui,
+            recorder=bdd_context["recorder"],
         )
     
     _status("Starting APDU factory reset...", "00_apdu_start")
@@ -178,7 +183,8 @@ def remove_for_verification(cc_session: Any, bdd_context: dict):
         set_status(
             text, shot_name, "bdd-reset",
             widget, status_label, app,
-            artifacts.screenshot_dir, observe_gui
+            artifacts.screenshot_dir, observe_gui,
+            recorder=bdd_context["recorder"],
         )
     
     _status("Remove card for final verification...", "02_verify_remove")
@@ -198,7 +204,8 @@ def reinsert_for_status_check(cc_session: Any, bdd_context: dict):
         set_status(
             text, shot_name, "bdd-reset",
             widget, status_label, app,
-            artifacts.screenshot_dir, observe_gui
+            artifacts.screenshot_dir, observe_gui,
+            recorder=bdd_context["recorder"],
         )
     
     _status("Reinsert card for status check...", "03_verify_reinsert")
@@ -221,7 +228,8 @@ def verify_setup_done_false(cc_session: Any, bdd_context: dict):
         set_status(
             text, shot_name, "bdd-reset",
             widget, status_label, app,
-            artifacts.screenshot_dir, observe_gui
+            artifacts.screenshot_dir, observe_gui,
+            recorder=bdd_context["recorder"],
         )
     
     _status("Verifying card is factory-reset...", "04_verify_blank")
@@ -271,7 +279,8 @@ def verify_event_log_complete(bdd_context: dict):
         set_status(
             text, shot_name, "bdd-reset",
             widget, status_label, app,
-            artifacts.screenshot_dir, observe_gui
+            artifacts.screenshot_dir, observe_gui,
+            recorder=bdd_context["recorder"],
         )
     
     # Record completion

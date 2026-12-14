@@ -88,7 +88,7 @@ def _mk_client(card_connector_mock=None):
 # PIN used to initialize the test card via card_setup().
 # A short, memorable value so tests can be re-run easily.
 # ⚠️  NEVER use on a card holding real funds.
-TESTPIN = b'123456'
+TESTPIN = os.environ.get("SATOCHIP_TEST_PIN", "123456").encode("utf-8")
 
 # A random PUK (unblock code) stored during card_setup but not actually used
 # in these tests — pysatochip requires a non-empty value at setup time.
@@ -676,6 +676,7 @@ class TestCardStatusIdentity:
         print("==================")
         assert isinstance(label, str)
 
+    @pytest.mark.destructive_card
     def test_card_label_roundtrip(self, cc_live):
         """
         Write a test label, read it back, then restore the original.
@@ -737,6 +738,7 @@ class TestCardStatusIdentity:
 
         pysatochip returns an ECPubkey object from electrum_ecc.
         """
+        cc_live.set_pin(0, list(TESTPIN))
         cc_live.card_get_status()  # populate cc.setup_done / is_seeded
         if not getattr(cc_live, 'is_seeded', False):
             pytest.skip("Card is not seeded — authentikey not available on blank card")
@@ -759,6 +761,7 @@ class TestCardStatusIdentity:
         Electrum's SatochipClient.label() uses this to build the fingerprint
         fallback label, so it must be populated correctly.
         """
+        cc_live.set_pin(0, list(TESTPIN))
         cc_live.card_get_status()
         if not getattr(cc_live, 'is_seeded', False):
             pytest.skip("Card is not seeded")
@@ -791,6 +794,7 @@ class TestCardStatusIdentity:
         This verifies the key is truly persistent on the card (not randomly
         re-generated).
         """
+        cc_live.set_pin(0, list(TESTPIN))
         cc_live.card_get_status()
         if not getattr(cc_live, 'is_seeded', False):
             pytest.skip("Card is not seeded")
@@ -821,6 +825,7 @@ class TestCardStatusIdentity:
         """
         from electrum.crypto import hash_160
 
+        cc_live.set_pin(0, list(TESTPIN))
         cc_live.card_get_status()
         if not getattr(cc_live, 'is_seeded', False):
             pytest.skip("Card is not seeded")
@@ -846,6 +851,7 @@ class TestCardStatusIdentity:
         """Print authentikey details for documentation."""
         from electrum.crypto import hash_160
 
+        cc_live.set_pin(0, list(TESTPIN))
         cc_live.card_get_status()
         if not getattr(cc_live, 'is_seeded', False):
             pytest.skip("Card is not seeded")
@@ -873,6 +879,7 @@ class TestCardStatusIdentity:
 
 @pytest.mark.integration
 @pytest.mark.requires_card
+@pytest.mark.destructive_card
 class TestCardInitialization:
     """
     Phase 3a: Initialise a blank Satochip card with a PIN.
@@ -987,6 +994,7 @@ class TestCardInitialization:
 
 @pytest.mark.integration
 @pytest.mark.requires_card
+@pytest.mark.destructive_card
 class TestWalletCreationKnownSeed:
     """
     Phase 3b: Import a known BIP39 test mnemonic and verify xpub derivation.
@@ -1152,6 +1160,7 @@ class TestWalletCreationKnownSeed:
 
 @pytest.mark.integration
 @pytest.mark.requires_card
+@pytest.mark.destructive_card
 class TestWalletCreationGeneratedSeed:
     """
     Phase 3c: Reset the seed, generate fresh random entropy and import it.
@@ -1329,6 +1338,7 @@ class TestWalletCreationGeneratedSeed:
 
 @pytest.mark.integration
 @pytest.mark.requires_card
+@pytest.mark.destructive_card
 class TestPINManagement:
     """
     Phase 4a: PIN management — verify, change, wrong-PIN counter, unblock.
@@ -1808,7 +1818,8 @@ class TestWalletSetupAndSign:
       - GUI screenshots  (if SATOCHIP_OBSERVE_GUI=1)
 
     Card state before:  factory-reset (setup_done=False)
-    Card state after:   setup_done=True, is_seeded=True
+    Card state after:   setup_done=True; is_seeded=False on protocol >= 16
+                        (the seed is cleared again), True on older applets.
 
     Prerequisites:
       - Card must be freshly factory-reset (blank)
@@ -1823,6 +1834,17 @@ class TestWalletSetupAndSign:
         """Return the 64-byte BIP39 masterseed for HUNGRY_MNEMONIC."""
         from electrum.keystore import bip39_to_seed
         return bip39_to_seed(HUNGRY_MNEMONIC, passphrase="")
+
+    @pytest.fixture(scope="class", autouse=True)
+    def _leave_card_clean(self, cc_live):
+        """Leave the card unseeded, like the other destructive phases do.
+
+        This class seeds the card with HUNGRY_MNEMONIC; the non-destructive
+        phases compare against ABANDON_MNEMONIC and import it themselves once
+        the card is unseeded (see _ensure_seeded_global).
+        """
+        yield
+        unseed_card(cc_live, what="TestWalletSetupAndSign")
 
     def test_wallet_setup_and_sign_message(self, cc_live, tmp_path):
         """
@@ -2346,21 +2368,86 @@ class TestSessionTimeout:
         )
 
 
+def _holds_abandon_seed(cc_live):
+    """True if the card's account key at m/44'/0'/0' is the abandon vector's (PIN verified)."""
+    from electrum.bip32 import BIP32Node
+    pubkey, _ = _derive_key(cc_live, "m/44'/0'/0'")
+    expected = BIP32Node.from_xkey(_XPUB_44).eckey.get_public_key_bytes(compressed=True)
+    return pubkey.get_public_key_bytes(compressed=True) == expected
+
+
+def unseed_card(cc_live, what="a destructive test"):
+    """Clear the card's seed after a destructive phase that replaced it.
+
+    card_reset_seed() exists from protocol 16 on.  An older applet keeps its
+    seed until a factory reset, which is reported and left to the operator.
+    """
+    try:
+        (_, _, _, d) = cc_live.card_get_status()
+        if not d['is_seeded']:
+            return
+        cc_live.card_verify_PIN_simple(TESTPIN)
+        if _holds_abandon_seed(cc_live):
+            return
+        if d['protocol_version'] < 16:
+            print(
+                f"[{what}] NOTICE: this applet (protocol {d['protocol_version']}) cannot reset the "
+                "seed; the card keeps it until a factory reset, so the phases that compare against "
+                "ABANDON_MNEMONIC will stop with a clear message."
+            )
+            return
+        _, sw1, sw2 = cc_live.card_reset_seed(list(TESTPIN))
+        print(f"[{what}] seed cleared again: SW=0x{sw1:02x}{sw2:02x}")
+    except Exception as exc:
+        print(f"[{what}] could not clear the card's seed: {exc!r}")
+
+
 # =============================================================================
 # Phase 5: Transaction / Message Signing (ECDSA)
 # =============================================================================
 
+_abandon_seed_verified = False
+
+
+@pytest.fixture(autouse=True)
+def _abandon_seed_may_have_changed(request):
+    """A destructive test may replace the card's seed: the next check must ask the card again."""
+    yield
+    if request.node.get_closest_marker("destructive_card") is not None:
+        globals()["_abandon_seed_verified"] = False
+
+
 def _ensure_seeded_global(cc_live):
     """Module-level helper: import abandon seed if card is not yet seeded."""
+    global _abandon_seed_verified
     from electrum.keystore import bip39_to_seed
     (_, _, _, d) = cc_live.card_get_status()
     if d['is_seeded']:
+        if _abandon_seed_verified:
+            return
+        # Seeded, but not known to be with the vector seed: say so here rather
+        # than in dozens of vector mismatches.  A card the PIN does not open is
+        # left to the test, as before.
+        try:
+            cc_live.card_verify_PIN_simple(TESTPIN)
+            holds_abandon = _holds_abandon_seed(cc_live)
+        except Exception:
+            return
+        if not holds_abandon:
+            pytest.fail(
+                "The card holds a seed other than ABANDON_MNEMONIC (left by a destructive test or "
+                "another wallet). These phases compare against the abandon vectors: factory-reset "
+                "the card and seed it with ABANDON_MNEMONIC, or on protocol >= 16 re-run with "
+                "--allow-destructive-card-tests so the destructive phases clean up after themselves."
+            )
+        _abandon_seed_verified = True
         return
     _, sw1, sw2 = cc_live.card_verify_PIN_simple(TESTPIN)
     assert (sw1, sw2) == (0x90, 0x00)
     cc_live.card_bip32_import_seed(
         list(bip39_to_seed(ABANDON_MNEMONIC, passphrase=""))
     )
+    _abandon_seed_verified = True
 
 
 def _derive_key(cc_live, path_str):
@@ -3125,19 +3212,25 @@ def _2fa_mac_for_sign_message(secret_2FA, message_bytes):
     """
     Compute the correct HMAC-SHA1 chalresponse for card_sign_message().
 
-    The Satochip applet derives the challenge as:
-        challenge = sha256(msg_magic(message)).hexdigest()   (32 bytes as hex)
-                  + "BB" * 32                               (32 bytes padding)
-    Then: mac = HMAC-SHA1(secret, bytes.fromhex(challenge))
+    pysatochip (since 0.18.5) hashes the message client-side and signs through
+    card_sign_transaction_hash(), whose 2FA challenge is the signed hash
+    followed by 32 bytes of 0xCC padding:
 
-    Reference: pysatochip/test_satochip.py::test_card_2FA (lines 282-286)
+        challenge = sha256d(msg_magic(message)) | 0xCC * 32
+        mac       = HMAC-SHA1(secret, challenge)
+
+    The dedicated SignMessage command (ins 0x6E), deprecated with applet
+    v0.16-0.0, used a single sha256 and 0xBB padding instead; that older form
+    is refused with SW=0x9C0B (wrong MAC) by a current applet.
+
+    Reference: pysatochip CardConnector.card_sign_message() docstring;
+    confirmed against the Satochip v0.16-0.1 applet on the simulator.
     """
     import hmac as _hmac
-    from hashlib import sha1, sha256
-    from pysatochip.util import msg_magic
-    paddedmsghash = sha256(msg_magic(message_bytes)).hexdigest()
-    challenge = paddedmsghash + 32 * "BB"
-    return _hmac.new(secret_2FA, bytes.fromhex(challenge), sha1).digest()
+    from hashlib import sha1
+    from pysatochip.util import msg_magic, sha256d
+    challenge = sha256d(msg_magic(message_bytes)) + 32 * b"\xCC"
+    return _hmac.new(secret_2FA, challenge, sha1).digest()
 
 
 def _2fa_mac_for_reset(secret_2FA):
@@ -3160,6 +3253,7 @@ def _2fa_mac_for_reset(secret_2FA):
 
 @pytest.mark.integration
 @pytest.mark.requires_card
+@pytest.mark.destructive_card
 class Test2FA:
     """
     Phase 7: 2FA (Two-Factor Authentication) enable/disable, crypt round-trip,
@@ -3390,12 +3484,11 @@ class Test2FA:
         card_sign_message() with a correctly computed offline HMAC-SHA1 must
         succeed (SW=0x9000) when 2FA is enabled.
 
-        The HMAC challenge format is:
-            challenge = sha256(msg_magic(message)).hexdigest() + "BB"*32
-            mac       = HMAC-SHA1(secret, bytes.fromhex(challenge))
+        The HMAC challenge format is that of card_sign_transaction_hash():
+            challenge = sha256d(msg_magic(message)) | 0xCC * 32
+            mac       = HMAC-SHA1(secret, challenge)
 
-        This is the only sign path where the challenge format is fully
-        specified for offline computation (from pysatochip/test_satochip.py).
+        See _2fa_mac_for_sign_message().
         """
         _require_card_state(cc_live, requires_setup=True)
         _ensure_seeded_global(cc_live)
@@ -3523,6 +3616,7 @@ class Test2FA:
 
 @pytest.mark.integration
 @pytest.mark.requires_card
+@pytest.mark.destructive_card
 class TestSeedReset:
     """
     Phase 8: Seed reset, post-reset error handling, and re-seeding lifecycle.
@@ -4433,6 +4527,7 @@ class TestMiscCardOperations:
         (_response, sw1, sw2, label) = result
         assert isinstance(label, str)
 
+    @pytest.mark.destructive_card
     def test_card_set_and_get_label(self, cc_live):
         """Set a label, read it back, then restore the original."""
         _require_card_state(cc_live, requires_setup=True)
@@ -4588,6 +4683,7 @@ def _card_derive_and_sign(cc_live, path_str, hash32):
 
 @pytest.mark.integration
 @pytest.mark.requires_card
+@pytest.mark.destructive_card
 class TestE2EFullLifecycle:
     """
     Complete card lifecycle: reset seed → import abandon mnemonic → derive
@@ -4745,6 +4841,7 @@ class TestE2EFullLifecycle:
 
 @pytest.mark.integration
 @pytest.mark.requires_card
+@pytest.mark.destructive_card
 class TestE2EPINLifecycle:
     """
     End-to-end PIN lifecycle: change PIN → derive keys → sign → change back.
@@ -5124,6 +5221,7 @@ class TestE2EMultiPathSigning:
 
 @pytest.mark.integration
 @pytest.mark.requires_card
+@pytest.mark.destructive_card
 class TestE2ESeedSwitch:
     """
     Switch between two different seeds and confirm complete key isolation:
@@ -5334,6 +5432,7 @@ class TestE2ERepeatedOperations:
 
 @pytest.mark.integration
 @pytest.mark.requires_card
+@pytest.mark.destructive_card
 class TestE2ECardReset:
     """
     Full card reset cycle:

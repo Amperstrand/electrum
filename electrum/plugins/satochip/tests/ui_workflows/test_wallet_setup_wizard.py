@@ -74,6 +74,7 @@ from electrum.plugins.satochip.tests.story_helpers import (
     TESTPIN,
     HUNGRY_MNEMONIC,
     create_gui_observer,
+    create_story_recorder,
     set_status,
 )
 from electrum.plugins.satochip.tests.ui_workflows.mock_card import (
@@ -185,8 +186,21 @@ class TestWalletSetupWizardWorkflow:
         self._plugins = plugins
         self._plugin = plugin
         yield
+        # DeviceMgr.on_stop() schedules stopped_event_async.set on the asyncio
+        # loop, so a loop must exist for plugins.stop() to end cleanly.
+        from electrum.util import create_and_start_event_loop, get_asyncio_loop
+
+        own_loop = None
+        try:
+            get_asyncio_loop()
+        except Exception:
+            own_loop = create_and_start_event_loop()
         plugins.stop()
         plugins.stopped_event.wait(timeout=10)
+        if own_loop is not None:
+            loop, stopping_fut, loop_thread = own_loop
+            stopping_fut.set_result(1)
+            loop_thread.join(timeout=5)
 
     def test_new_satochip_wallet_wizard(
         self,
@@ -219,9 +233,11 @@ class TestWalletSetupWizardWorkflow:
         # create_gui_observer checks SATOCHIP_OBSERVE_GUI internally.
         # Returns (None, None, None, False) in headless mode — all set_status
         # calls below become no-ops.
+        mock_cc = MockCardConnectorFactory.create("SEEDED")
         _app, _obs_widget, _obs_label, _observe = create_gui_observer(
-            "Satochip Wallet Setup Wizard Test"
+            "Satochip Wallet Setup Wizard Test", card=real_card_connector or mock_cc
         )
+        recorder = create_story_recorder(ui_artifact_root, "Wallet setup wizard")
 
         def _status(text: str, shot_name: str | None = None) -> None:
             """Print step + update observer window if visible."""
@@ -230,6 +246,7 @@ class TestWalletSetupWizardWorkflow:
                 _obs_widget, _obs_label, _app,
                 ui_artifact_root / "screenshots",
                 _observe,
+                recorder=recorder,
             )
 
         # --- Step 0: Record launch --------------------------------------------
@@ -362,7 +379,7 @@ class TestWalletSetupWizardWorkflow:
             from electrum.plugins.satochip.satochip import SatochipClient
 
             def _mock_cc_factory(client=None, loglevel=0):
-                return MockCardConnectorFactory.create("SEEDED")
+                return mock_cc
 
             with patch(
                 "electrum.plugins.satochip.satochip.CardConnector",

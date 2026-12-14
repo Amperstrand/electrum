@@ -58,6 +58,7 @@ from electrum.plugins.satochip.tests.story_helpers import (
     HUNGRY_MNEMONIC,
     StoryArtifacts,
     create_gui_observer,
+    create_story_recorder,
     set_status,
     record_event,
     require_card_state,
@@ -186,19 +187,56 @@ class TestStory0FactoryReset:
         PREFIX = "story-0-factory-reset"
         artifacts = StoryArtifacts(cast(Path, story_artifact_root), PREFIX)
         events: list[dict[str, Any]] = []
-        observer = create_gui_observer("Story 0 - Factory Reset")
+        observer = create_gui_observer("Story 0 - Factory Reset", card=cc_session)
         app, widget, status_label, observe_gui = cast(tuple[Any, Any, Any, bool], observer)
+        recorder = create_story_recorder(artifacts.artifact_dir, "Story 0 - Factory Reset")
 
         def _status(text: str, shot_name: str | None = None) -> None:
-            set_status(text, shot_name, PREFIX, widget, status_label, app, artifacts.screenshot_dir, observe_gui)
+            set_status(text, shot_name, PREFIX, widget, status_label, app, artifacts.screenshot_dir, observe_gui, recorder=recorder)
 
         _ = (require_card_state, wait_for_card_absent)
 
-        if not observe_gui:
+        # A mock card plays the remove/reinsert itself, so it needs nobody
+        # watching a window; hardware does.
+        mock_card = hasattr(cc_session, "simulate_unplug")
+        if not observe_gui and not mock_card:
             _cascade_skip["story_0"] = "SKIPPED: GUI required for APDU reset"
             pytest.skip("Story 0 requires GUI mode (SATOCHIP_OBSERVE_GUI=1)")
 
         _status("Starting factory reset...", "00_start")
+
+        if os.environ.get("SATOCHIP_ASSUME_FACTORY_RESET") == "1":
+            # For a card that is already factory-fresh (a freshly started applet
+            # simulator has no power cycle to reset from): verify the
+            # precondition instead of resetting, so the lifecycle can continue.
+            # Nothing is written to the card; a card that is not blank fails.
+            (_, sw1, sw2, status_dict) = cc_session.card_get_status()
+            setup_done = status_dict.get("setup_done")
+            record_event(
+                {
+                    "event": "factory_reset_precondition",
+                    "setup_done": setup_done,
+                    "sw": f"{sw1:02X}{sw2:02X}",
+                    "status": "ok" if setup_done is False else "failed",
+                },
+                artifacts.log_path,
+                events,
+            )
+            if setup_done is not False:
+                _cascade_skip["story_0"] = (
+                    f"FAILED: SATOCHIP_ASSUME_FACTORY_RESET=1 but card is not factory-fresh (setup_done={setup_done})"
+                )
+                _status(f"FAILED: card is not factory-fresh (setup_done={setup_done})", "05_failed_not_blank")
+                pytest.fail(f"Card is not factory-fresh: setup_done={setup_done}")
+            _cascade_skip["story_0"] = "passed"
+            _cascade_skip["story_0_note"] = (
+                "precondition verified: already factory-fresh (SATOCHIP_ASSUME_FACTORY_RESET=1)"
+            )
+            _status(
+                "Card is already factory-fresh — reset skipped (SATOCHIP_ASSUME_FACTORY_RESET=1)",
+                "06_precondition_ok",
+            )
+            pytest.skip("Factory reset skipped: card verified factory-fresh (SATOCHIP_ASSUME_FACTORY_RESET=1)")
 
         _status("Running APDU factory-reset flow...", "01_apdu_start")
         try:
@@ -340,11 +378,12 @@ class TestStory1WalletSetupAndSign:
         PREFIX = "story-1-wallet-setup-and-sign"
         artifacts = StoryArtifacts(cast(Path, story_artifact_root), PREFIX)
         events: list[dict[str, Any]] = []
-        observer = create_gui_observer("Story 1 - Wallet Setup & Sign")
+        observer = create_gui_observer("Story 1 - Wallet Setup & Sign", card=cc_session)
         app, widget, status_label, observe_gui = cast(tuple[Any, Any, Any, bool], observer)
+        recorder = create_story_recorder(artifacts.artifact_dir, "Story 1 - Wallet Setup & Sign")
 
         def _status(text: str, shot_name: str | None = None) -> None:
-            set_status(text, shot_name, PREFIX, widget, status_label, app, artifacts.screenshot_dir, observe_gui)
+            set_status(text, shot_name, PREFIX, widget, status_label, app, artifacts.screenshot_dir, observe_gui, recorder=recorder)
 
         _status("Starting wallet setup & sign workflow...", "00_start")
 
@@ -728,11 +767,12 @@ class TestStory2WrongPinUntilBlock:
         PREFIX = "story-2-wrong-pin-until-block"
         artifacts = StoryArtifacts(cast(Path, story_artifact_root), PREFIX)
         events: list[dict[str, Any]] = []
-        observer = create_gui_observer("Story 2 - Wrong PIN Until Block")
+        observer = create_gui_observer("Story 2 - Wrong PIN Until Block", card=cc_session)
         app, widget, status_label, observe_gui = cast(tuple[Any, Any, Any, bool], observer)
+        recorder = create_story_recorder(artifacts.artifact_dir, "Story 2 - Wrong PIN Until Block")
 
         def _status(text: str, shot_name: str | None = None) -> None:
-            set_status(text, shot_name, PREFIX, widget, status_label, app, artifacts.screenshot_dir, observe_gui)
+            set_status(text, shot_name, PREFIX, widget, status_label, app, artifacts.screenshot_dir, observe_gui, recorder=recorder)
 
         _status("Starting wrong PIN until block workflow...", "00_start")
 
@@ -935,11 +975,12 @@ class TestStory3PukRecoveryAndVerify:
         PREFIX = "story-3-puk-recovery-and-verify"
         artifacts = StoryArtifacts(cast(Path, story_artifact_root), PREFIX)
         events: list[dict[str, Any]] = []
-        observer = create_gui_observer("Story 3 - PUK Recovery and Verify")
+        observer = create_gui_observer("Story 3 - PUK Recovery and Verify", card=cc_session)
         app, widget, status_label, observe_gui = cast(tuple[Any, Any, Any, bool], observer)
+        recorder = create_story_recorder(artifacts.artifact_dir, "Story 3 - PUK Recovery and Verify")
 
         def _status(text: str, shot_name: str | None = None) -> None:
-            set_status(text, shot_name, PREFIX, widget, status_label, app, artifacts.screenshot_dir, observe_gui)
+            set_status(text, shot_name, PREFIX, widget, status_label, app, artifacts.screenshot_dir, observe_gui, recorder=recorder)
 
         _status("Starting PUK recovery workflow...", "00_start")
 

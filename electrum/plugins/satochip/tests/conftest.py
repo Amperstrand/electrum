@@ -74,6 +74,40 @@ def pytest_addoption(parser):
         default=False,
         help="run end-to-end user story tests (requires real Satochip hardware)",
     )
+    parser.addoption(
+        "--use-mock-card",
+        action="store_true",
+        default=False,
+        help="substitute MockCardConnector for the live card (cc_session): stories run "
+             "with no card, reader, pcscd or simulator; card removals are simulated",
+    )
+
+
+# =============================================================================
+# Story storyboards
+# =============================================================================
+
+_report_outcomes = {}
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    rep = outcome.get_result()
+    if rep.when == "call":
+        _report_outcomes[item.nodeid] = rep.outcome
+
+
+def pytest_runtest_teardown(item):
+    from electrum.plugins.satochip.tests.story_helpers import finish_all_recorders
+
+    finish_all_recorders(_report_outcomes.get(item.nodeid))
+
+
+def pytest_terminal_summary(terminalreporter):
+    from electrum.plugins.satochip.tests.story_helpers import storyboard_summary
+
+    storyboard_summary(terminalreporter)
 
 
 # =============================================================================
@@ -224,9 +258,11 @@ def pytest_collection_modifyitems(config, items):
     This allows tests marked with @pytest.mark.requires_card to be skipped
     if the card is not available, without requiring explicit skip logic.
     """
-    # Check availability once per collection
-    card_exists = can_detect_card()
-    pcscd_exists = has_remote_pcscd()
+    # Check availability once per collection.  With --use-mock-card nothing is
+    # asked of pcscd, so the card is not probed at all.
+    use_mock_card = config.getoption("--use-mock-card")
+    card_exists = True if use_mock_card else can_detect_card()
+    pcscd_exists = True if use_mock_card else has_remote_pcscd()
     
     if not card_exists:
         skip_card = pytest.mark.skip(reason="Satochip hardware not available")
@@ -288,8 +324,18 @@ def cc_session(request):
 
     Yields the connected CardConnector.  Disconnects on teardown.
     Skips all dependent tests if no socket / card is reachable.
+
+    With --use-mock-card, yields one session-wide MockCardConnector in the
+    BLANK state instead: the stories then walk the whole lifecycle
+    (factory reset -> setup -> PIN block -> PUK recovery) on a software card.
     """
     import logging
+
+    if request.config.getoption("--use-mock-card"):
+        from electrum.plugins.satochip.tests.ui_workflows.mock_card import MockCardConnectorFactory
+        os.environ["SATOCHIP_CARD_KIND"] = "MOCK (MockCardConnector, no hardware; card removals simulated)"
+        yield MockCardConnectorFactory.create("BLANK")
+        return
 
     # Ensure the pcscd socket env var is set
     if "PCSCLITE_CSOCK_NAME" not in os.environ:
@@ -339,8 +385,18 @@ def story_artifact_root(tmp_path_factory):
     for user story test outputs (logs, screenshots, exported wallets, etc.).
 
     Returns the Path to the created directory.
+
+    Set SATOCHIP_ARTIFACT_DIR to keep the artefacts somewhere durable
+    (a timestamped subdirectory is created there) instead of pytest's tmp dir.
     """
     import datetime
+    from pathlib import Path
+
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    root = os.environ.get("SATOCHIP_ARTIFACT_DIR")
+    if root:
+        artifact_dir = Path(root) / f"satochip_user_stories_{timestamp}"
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        return artifact_dir
     artifact_dir = tmp_path_factory.mktemp(f"satochip_user_stories_{timestamp}", numbered=False)
     return artifact_dir

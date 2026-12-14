@@ -169,6 +169,50 @@ Screenshots are saved to the test's artifact directory under `screenshots/`.
 SATOCHIP_OBSERVE_GUI=1 python3 -m pytest -v ... -s
 ```
 
+### Visual stories: screenshots, recordings, storyboards
+
+With `SATOCHIP_OBSERVE_GUI=1`, each captioned step is rendered offscreen (no X
+server needed: `QT_QPA_PLATFORM=offscreen`) as one image of every visible
+window — the Electrum wizard or dialog next to the observer — and collected
+into a storyboard:
+
+```
+<artifact root>/<story>/
+  screenshots/          # one composite per step + index.jsonl
+  storyboard.html       # filmstrip: caption, screenshot and events of each step
+  frames/               # only with SATOCHIP_RECORD_SCREEN=1
+  storyboard.mp4
+  storyboard.gif
+```
+
+| Switch | Effect |
+| --- | --- |
+| `SATOCHIP_OBSERVE_GUI=1` | composites + `storyboard.html` |
+| `SATOCHIP_RECORD_SCREEN=1` | additionally `storyboard.mp4` / `.gif`, timed as run (needs `ffmpeg`) |
+| `SATOCHIP_ARTIFACT_DIR=<dir>` | where the artifact roots go (default: pytest's tmp dir) |
+| `--use-mock-card` | run against `ui_workflows/mock_card.py`: no card and no pcscd, card removals are simulated |
+| `SATOCHIP_ASSUME_FACTORY_RESET=1` | Story 0 only verifies that the card is blank instead of resetting it (for a simulator, which cannot power-cycle) |
+
+The observer also shows a **card panel**: the card's cached state (setup,
+seed, protocol, 2FA, PIN0/PUK0 tries) and the last card calls with their
+status word or error. It only reads what the tests exchange anyway and never
+sends anything itself.
+
+`scripts/run_user_stories_visual.sh` runs the story suite with all of this on.
+It is mock mode by default and does not touch a real reader unless asked:
+
+```bash
+bash scripts/run_user_stories_visual.sh              # mock card, no hardware
+bash scripts/run_user_stories_visual.sh --no-video   # screenshots + storyboard only
+PCSCLITE_CSOCK_NAME=/run/pcscd/pcscd.comm \
+  bash scripts/run_user_stories_visual.sh --real --list   # show the readers, run nothing
+PCSCLITE_CSOCK_NAME=/run/pcscd/pcscd.comm \
+  bash scripts/run_user_stories_visual.sh --real     # destructive: test card or simulator only
+```
+
+`--real` refuses to run when a reader matches `SATOCHIP_FORBID_READER`
+(default: `Gemalto`).
+
 ---
 
 ## Artifacts
