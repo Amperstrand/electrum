@@ -629,6 +629,8 @@ class WCSatochipUnlock(WCHWUnlock):
         t = threading.Thread(target=unlock_task, args=(client,), daemon=True)
         t.start()
 
+
+class SatochipSettingsDialog(WindowModalDialog):
     """Tabbed settings dialog for Satochip device.
     
     Tab 1 - Information: Device status, versions, card info
