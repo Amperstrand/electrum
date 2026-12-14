@@ -38,16 +38,16 @@ Stories run in dependency order:
   Story 3 — TestStory3PukRecoveryAndVerify (PUK recovery, verify PIN restored)
 
 Options:
-  --headless      Run without GUI observer. Automatically skips Story 0 (factory
-                  reset requires physical card interaction with GUI prompts).
-                  Use without --headless to include Story 0.
+  --headless      Run without GUI observer. Skips Story 0 for a real card (its reset
+                  needs a user who reads the prompts). Story 0 stays for a mock card
+                  (--use-mock-card) or an emulated one (SATOCHIP_SIM_CONTROL).
   --story N       Run only Story N (e.g. --story 2 runs TestStory2...)
   --no-reset      Skip Story 0 (factory reset). Implies card is already set up.
                   If both --story and --no-reset are given, --story takes precedence.
   --help          Show this help and exit
 
-Note: Story 0 (Factory Reset) requires GUI mode for physical card removal/reinsertion
-      prompts. When --headless is used without --story 0, Story 0 is automatically skipped.
+Note: Story 0 (Factory Reset) needs GUI mode with a real card, so that the user sees
+      when to remove and reinsert it. Mock and emulated cards run it headless.
 
 Extra args are passed directly to pytest (e.g. --tb=short, -x, etc.)
 
@@ -100,11 +100,18 @@ if [[ ${#story_filter[@]} -gt 0 && $no_reset -eq 1 ]]; then
     no_reset=0
 fi
 
-# --headless implies --no-reset when Story 0 would run (needs GUI for physical card interaction)
-if [[ $headless -eq 1 && $no_reset -eq 0 && ${#story_filter[@]} -eq 0 ]]; then
-    echo "WARNING: Story 0 requires GUI mode (physical card interaction)."
+# --headless implies --no-reset when Story 0 would run: a real card needs a user
+# who reads the instructions. A mock card (--use-mock-card) or an emulated one
+# (SATOCHIP_SIM_CONTROL, see scripts/satochip_sim.sh) handles the card itself.
+hands_free=0
+[[ -n "${SATOCHIP_SIM_CONTROL:-}" ]] && hands_free=1
+for arg in ${extra_args[@]+"${extra_args[@]}"}; do
+    [[ "$arg" == "--use-mock-card" ]] && hands_free=1
+done
+if [[ $headless -eq 1 && $no_reset -eq 0 && ${#story_filter[@]} -eq 0 && $hands_free -eq 0 ]]; then
+    echo "WARNING: Story 0 needs GUI mode for a real card (the user must read the prompts)."
     echo "         Skipping factory reset (--no-reset implied)."
-    echo "         Use without --headless to include Story 0."
+    echo "         Use without --headless, a mock card or an emulated one to include Story 0."
     no_reset=1
 fi
 
